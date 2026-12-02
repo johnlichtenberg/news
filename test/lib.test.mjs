@@ -1,7 +1,7 @@
 // node test/lib.test.mjs
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { combineFeeds, filterItems, sectionsFor, SECTION_ORDER, NYT_SECTIONS, WSJ_SECTIONS, MERGED_SECTIONS, resolveSection, canonicalSection, sectionMatches, dayLabel, etToday, clockET, feedLists, nextOlderMonth, monthLabel, parseQuery, queryMatches, filterByQuery, snippetAround, mergeSearchHits } from "../docs/lib.js";
+import { combineFeeds, filterItems, sectionsFor, subsectionsFor, SECTION_ORDER, NYT_SECTIONS, WSJ_SECTIONS, MERGED_SECTIONS, NYT_SUBSECTIONS, resolveSection, resolveSub, canonicalSection, sectionMatches, itemMatches, dayLabel, etToday, clockET, feedLists, nextOlderMonth, monthLabel, parseQuery, queryMatches, filterByQuery, snippetAround, mergeSearchHits } from "../docs/lib.js";
 import { parseProquest } from "../worker/parse.js";
 import { FEEDS } from "../worker/feeds.js";
 
@@ -148,6 +148,7 @@ ok(/id="sections"/.test(html), "section chips under the paper chips");
 ok(/class="tabs sections"/.test(html), "section row is a scrollable tabs strip");
 ok(/data-section/.test(app) && /renderSectionTabs/.test(app), "section chips are rendered from stored sections");
 ok(/h\.set\("section"/.test(app) && /h\.get\("section"\)/.test(app), "selected section is remembered in the URL hash");
+ok(/h\.set\("sub"/.test(app) && /h\.get\("sub"\)/.test(app), "selected subsection is remembered in the URL hash");
 ok(/el\("span", "section"/.test(app), "cards show the section next to paper and date");
 for (const p of ["All", "NYT", "WSJ"]) ok(html.includes(`data-paper="${p}"`), "paper filter " + p);
 for (const m of html.matchAll(/<a [^>]*>/g)) ok(/rel="noopener noreferrer"/.test(m[0]), "header link rel " + m[0]);
@@ -216,7 +217,34 @@ ok(!/localStorage|sessionStorage/.test(readFileSync(new URL("../docs/lib.js", im
   eq(sectionsFor([], "All"), []);
   ok(sectionMatches("Tech", "Technology", "All"));
   ok(!sectionMatches("Politics", "U.S.", "All"));
+
   ok(sectionMatches("Politics", "U.S.", "NYT"));
+  eq(NYT_SUBSECTIONS["U.S."][0], "Politics");
+  eq(NYT_SUBSECTIONS.World, ["Africa", "Americas", "Asia", "Australia", "Canada", "Europe", "Middle East"]);
+  const withSubs = [
+    ...listed,
+    { paper: "NYT", title: "Upshot one", date: "2026-11-23", doc: "40", section: "U.S.", sub: "The Upshot" },
+    { paper: "NYT", title: "Europe one", date: "2026-11-23", doc: "41", section: "World", sub: "Europe" },
+    { paper: "NYT", title: "DealBook one", date: "2026-11-23", doc: "42", section: "Business", sub: "DealBook" },
+  ];
+  eq(filterItems(withSubs, "NYT", "U.S.", "The Upshot").map((i) => i.doc), ["40"]);
+  eq(filterItems(withSubs, "NYT", "U.S.", "Politics").map((i) => i.doc), ["30"]);
+  eq(filterItems(withSubs, "NYT", "U.S.", "All").map((i) => i.doc).includes("40"), true);
+  eq(filterItems(withSubs, "NYT", "World", "Europe").map((i) => i.doc), ["41"]);
+  eq(filterItems(withSubs, "NYT", "Business", "DealBook").map((i) => i.doc), ["42"]);
+  eq(filterItems(withSubs, "NYT", "Business", "Tech").map((i) => i.doc), [], "Tech chip is empty without Technology items");
+  eq(subsectionsFor(withSubs, "NYT", "U.S."), ["Politics", "New York", "The Upshot"]);
+  eq(subsectionsFor(withSubs, "NYT", "World"), ["Europe"]);
+  eq(subsectionsFor(withSubs, "All", "U.S."), [], "no subsection row in the All-papers view");
+  eq(subsectionsFor(withSubs, "WSJ", "World"), []);
+  eq(resolveSub("U.S.", "The Upshot", "NYT"), "The Upshot");
+  eq(resolveSub("U.S.", "The Upshot", "WSJ"), "All");
+  eq(resolveSub("World", "Mars", "NYT"), "All");
+  ok(itemMatches({ section: "U.S.", sub: "The Upshot" }, "U.S.", "NYT", "The Upshot"));
+  ok(!itemMatches({ section: "U.S.", sub: "The Upshot" }, "U.S.", "NYT", "Education"));
+  ok(itemMatches({ section: "Politics" }, "U.S.", "NYT", "Politics"));
+  ok(sectionMatches("Real Estate", "Lifestyle", "NYT"), "Lifestyle includes Real Estate, as on the NYT Lifestyle menu");
+
   const merged = mergeSearchHits(filterItems(listed, "All", "Business"), [
     { id: "20", paper: "NYT", date: "2026-11-23", title: "A business story", snippet: "in the body" },
     { id: "99", paper: "NYT", date: "2026-11-21", title: "Remote only, no section", snippet: "mentions business" },

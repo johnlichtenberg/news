@@ -42,14 +42,16 @@ async function enrichSearchSections(env, items) {
   const byId = new Map();
   try {
     if (env.NEWS_HISTORY) {
-      for (const h of await loadHeadlines(env.NEWS_HISTORY)) if (h && h.id && h.section) byId.set(String(h.id), h.section);
+      for (const h of await loadHeadlines(env.NEWS_HISTORY)) {
+        if (h && h.id && h.section) byId.set(String(h.id), { section: h.section, ...(h.sub ? { sub: h.sub } : {}) });
+      }
     }
   } catch { /* headlines unavailable */ }
   let catalog = null;
   try { catalog = await loadCatalog(env); } catch { catalog = null; }
   return items.map((it) => {
     if (!it || it.section) return it;
-    if (it.id && byId.get(String(it.id))) return { ...it, section: byId.get(String(it.id)) };
+    if (it.id && byId.get(String(it.id))) return { ...it, ...byId.get(String(it.id)) };
     if (catalog && catalog.ok) {
       const filled = applyCatalog([it], catalog)[0];
       if (filled && filled.section) return filled;
@@ -133,9 +135,9 @@ async function handlePostText(request, env, h) {
 // Items stored while the feed's dates could not be read fall back to the ET day they were first seen.
 const seenDay = new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit" });
 // ts (ISO pubDate timestamp) is included only when the feed gave one.
-const publicItems = (items) => items.map(({ paper, title, date, ts, section, link, seen }) =>
+const publicItems = (items) => items.map(({ paper, title, date, ts, section, sub, link, seen }) =>
   ({ paper, title, date: date || (Number.isFinite(seen) ? seenDay.format(seen) : null), ...(ts ? { ts } : {}),
-    ...(section ? { section } : {}), link }));
+    ...(section ? { section } : {}), ...(sub ? { sub } : {}), link }));
 
 // Fetch one feed, merge into history (writes only the current month's shard, only if changed) and return
 // the recent history: this month's and last month's shards, plus the list of all stored months.

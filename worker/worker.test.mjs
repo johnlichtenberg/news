@@ -7,7 +7,7 @@ import { keepItem } from "./parse.js";
 import { mergeShard, purgeShard, storeBatch, readShard, readIndex, docviewId, changed, monthOf, prevMonth, isMonth } from "./history.js";
 import { normalizeId, normalizeText, TEXT_KEY, timingSafeEqual, rateLimited, SEARCH_LIMIT } from "./search.js";
 import { parseResults, parseSearchForm, buildSearchBody, parseCiteDate, classifyPaper, cleanTitle, snippetFrom, mergeLiveHits, looksLikeChallenge, looksLikeLogin, cookieHeader, collectCookies, cacheKey, isAllowedConnect, originAllowed, docviewUrl, libraryLink as libLink, ezproxyConnectTicket } from "./proquest.js";
-import { sectionFromUrl, tabFor, titleVariants, prefixSection, bylineSection, parseUrlset, parseRssEntries, matchHeadline, buildIndex, applyCatalog, migrateSection, isLegacySection, indexFromEntries, catalogMonthUrl, NEWS_SITEMAPS, _catalog, assignSection } from "./sections.js";
+import { sectionFromUrl, tabFor, labelsFor, titleVariants, prefixSection, prefixLabels, bylineSection, parseUrlset, parseRssEntries, matchHeadline, buildIndex, applyCatalog, rematchCatalog, migrateSection, isLegacySection, indexFromEntries, catalogMonthUrl, NEWS_SITEMAPS, _catalog, assignSection } from "./sections.js";
 
 const ORIGIN = "https://johnlichtenberg.github.io";
 let n = 0;
@@ -595,7 +595,31 @@ _test.rate.reset();
   eq(tabFor("WSJ", "arts-culture"), "Arts");
   eq(tabFor("WSJ", "lifestyle"), "Lifestyle");
   eq(tabFor("WSJ", "personal-finance"), "Personal Finance");
+
   eq(tabFor("WSJ", "articles"), "Other");
+  eq(tabFor("NYT", "upshot"), "U.S.");
+  eq(tabFor("NYT", "obituaries"), "U.S.");
+  eq(labelsFor("NYT", "upshot", "gen-z-elder-care").sub, "The Upshot");
+  eq(labelsFor("NYT", "world", "europe"), { section: "World", sub: "Europe" });
+  eq(labelsFor("NYT", "world", "some-headline-slug"), { section: "World", sub: "" }, "article slugs are not subsections");
+  eq(labelsFor("NYT", "business", "dealbook"), { section: "Business", sub: "DealBook" });
+  eq(labelsFor("NYT", "business", "energy-environment"), { section: "Business", sub: "Energy Transition" });
+  eq(labelsFor("NYT", "technology", "personaltech"), { section: "Technology", sub: "Personal Tech" });
+  eq(labelsFor("NYT", "arts", "design"), { section: "Arts", sub: "Visual Arts" });
+  eq(labelsFor("NYT", "movies", ""), { section: "Arts", sub: "Movies" });
+  eq(labelsFor("NYT", "education", ""), { section: "U.S.", sub: "Education" });
+  eq(labelsFor("NYT", "opinion", "letters"), { section: "Opinion", sub: "Letters" });
+  eq(labelsFor("NYT", "opinion", "contributors"), { section: "Opinion", sub: "Guest Essays" });
+  eq(labelsFor("NYT", "fashion", "weddings"), { section: "Style", sub: "Love" });
+  eq(labelsFor("NYT", "us", "christa-pike-tennessee-execution"), { section: "U.S.", sub: "" });
+  eq(sectionFromUrl("https://www.nytimes.com/2026/12/02/world/europe/germany-afd-spy-secrets.html", "NYT").seg, "europe");
+  eq(sectionFromUrl("https://www.nytimes.com/2026/11/25/upshot/gen-z-elder-care.html", "NYT").raw, "upshot");
+  eq(sectionFromUrl("https://www.nytimes.com/2026/11/23/us/politics/x.html", "NYT").seg, "", "politics path stores the Politics tab, not a U.S. subsection segment");
+  eq(labelsFor("WSJ", "world", "europe"), { section: "World", sub: "" }, "WSJ subsections are not classified");
+  eq(prefixLabels("Upshot: How Gen Z cares for elders"), { section: "U.S.", sub: "The Upshot" });
+  eq(prefixLabels("DealBook: Can Huang return to Nvidia?"), { section: "Business", sub: "DealBook" });
+  eq(prefixSection("Upshot: How Gen Z cares for elders"), "U.S.");
+
   eq(prefixSection("DealBook: Can Huang return to Nvidia?"), "Business");
   eq(prefixSection("N.Y. Today: A councilwoman takes aim at a housing survey"), "New York");
   eq(prefixSection("Daily Briefing: Weil Gotshal Bankruptcy Chief Takes Team to Skadden"), "Other");
@@ -658,6 +682,38 @@ _test.rate.reset();
     { paper: "NYT", title: "OpenAI Engineer Secretly Recorded Dozens of Meetings, Prosecutors Say", date: "2026-11-23", section: "Arts" },
   ], cat);
   eq(keptOfficial[0].section, "Arts", "already-official labels are not rematched on every refresh");
+
+  const europeIdx = buildIndex(parseUrlset(`<urlset xmlns:news="http://www.google.com/schemas/sitemap-news/0.9">
+    <url><loc>https://www.nytimes.com/2026/12/02/world/europe/germany-afd-spy-secrets.html</loc>
+      <news:title>Germany AfD Spy Secrets</news:title></url>
+    <url><loc>https://www.nytimes.com/2026/11/25/upshot/gen-z-elder-care.html</loc>
+      <news:title>Gen Z Elder Care</news:title></url>
+  </urlset>`, "NYT"));
+  const europeHit = matchHeadline("Germany AfD Spy Secrets", "2026-12-02", "NYT", europeIdx);
+  eq(europeHit.section, "World");
+  eq(europeHit.sub, "Europe");
+  const packed = { NYT: europeIdx, WSJ: slugIdx };
+  const skipped = applyCatalog([
+    { paper: "NYT", title: "Germany AfD Spy Secrets", date: "2026-12-02", section: "World" },
+  ], packed);
+  eq(skipped[0].sub, undefined, "live /feed path does not rematch official labels just to add a subsection");
+  const backfilled = rematchCatalog([
+    { paper: "NYT", title: "Germany AfD Spy Secrets", date: "2026-12-02", section: "World" },
+    { paper: "NYT", title: "Gen Z Elder Care", date: "2026-11-25", section: "Other" },
+  ], packed);
+  eq(backfilled[0].section, "World");
+  eq(backfilled[0].sub, "Europe");
+  eq(backfilled[1].section, "U.S.");
+  eq(backfilled[1].sub, "The Upshot");
+  const withSub = mergeShard([], [{ ...it(300, "2026-11-18"), section: "World", sub: "Europe" }], [], T);
+  eq(withSub[0].sub, "Europe");
+  const keptSub = mergeShard(withSub, [{ ...it(300, "2026-11-18"), section: "World" }], [], T);
+  eq(keptSub[0].sub, "Europe", "stored subsection kept when the live item has none yet");
+  ok(!changed(withSub, keptSub), "same subsection is not a write");
+  const addedSub = mergeShard([{ ...it(301, "2026-11-18"), id: "301", section: "World", seen: T }], [{ ...it(301, "2026-11-18"), section: "World", sub: "Europe" }], [], T);
+  eq(addedSub[0].sub, "Europe");
+  ok(changed([{ ...it(301, "2026-11-18"), id: "301", section: "World", seen: T }], addedSub), "newly assigned subsection triggers a write");
+
 
   // mergeShard keeps and fills section; change detection includes it
   const withSec = mergeShard([], [{ ...it(200, "2026-11-18"), section: "Tech" }], [], T);

@@ -5,7 +5,7 @@ import { writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { FEEDS } from "./feeds.js";
-import { parseUrlset, parseRssEntries, indexFromEntries, applyCatalog, catalogMonthUrl, NEWS_SITEMAPS, OFFICIAL_RSS } from "./sections.js";
+import { parseUrlset, parseRssEntries, indexFromEntries, rematchCatalog, catalogMonthUrl, NEWS_SITEMAPS, OFFICIAL_RSS } from "./sections.js";
 
 const NS = "64d4a2262065442ca10a11f79c670480";
 const write = process.argv.includes("--write");
@@ -141,17 +141,25 @@ for (const feed of FEEDS) {
     catch (e) {
       if (!/not found|404/i.test(String(e.stderr || e.message))) throw e;
     }
-    const prevSec = new Map((cur.items || []).map((i) => [i.id || i.link, i.section || ""]));
-    const before = [...prevSec.values()].filter(Boolean).length;
-    const items = applyCatalog(cur.items || [], catalogs);
+    const prev = new Map((cur.items || []).map((i) => [i.id || i.link, { section: i.section || "", sub: i.sub || "" }]));
+    const before = [...prev.values()].filter((v) => v.section).length;
+    const items = rematchCatalog(cur.items || [], catalogs);
     const after = items.filter((i) => i && i.section).length;
-    const relabeled = items.filter((it) => (it.section || "") !== (prevSec.get(it.id || it.link) || "")).length;
+    const relabeled = items.filter((it) => {
+      const old = prev.get(it.id || it.link) || { section: "", sub: "" };
+      return (it.section || "") !== old.section || (it.sub || "") !== old.sub;
+    }).length;
     counts.total += items.length;
     counts.filled += after;
     counts.unknown[feed.paper] += items.length - after;
+    if (!counts.subs) counts.subs = { NYT: {}, WSJ: {} };
     for (const it of items) {
       const sec = it.section || "(none)";
       counts[feed.paper][sec] = (counts[feed.paper][sec] || 0) + 1;
+      if (it.sub) {
+        const k = sec + " / " + it.sub;
+        counts.subs[feed.paper][k] = (counts.subs[feed.paper][k] || 0) + 1;
+      }
     }
     console.log(`${key}: ${items.length} items, ${before} had a section, ${after} after match, ${relabeled} changed`);
     if (write && relabeled) {
@@ -165,5 +173,6 @@ for (const feed of FEEDS) {
 
 console.log("\nNYT", counts.NYT);
 console.log("WSJ", counts.WSJ);
+console.log("NYT subs", counts.subs && counts.subs.NYT);
 console.log("unknown", counts.unknown, "filled", counts.filled, "of", counts.total);
 if (!write) console.log("dry run; pass --write to update KV");

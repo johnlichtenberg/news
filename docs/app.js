@@ -1,4 +1,4 @@
-import { combineFeeds, filterItems, filterByQuery, mergeSearchHits, dayLabel, clockET, feedLists, nextOlderMonth, monthLabel, sectionsFor, isKnownSection, resolveSection, canonicalSection } from "./lib.js";
+import { combineFeeds, filterItems, filterByQuery, mergeSearchHits, dayLabel, clockET, feedLists, nextOlderMonth, monthLabel, sectionsFor, subsectionsFor, isKnownSection, resolveSection, canonicalSection, resolveSub } from "./lib.js";
 
 const RELAY = "https://news-feeds-relay.johnlichtenberg.workers.dev";
 const LIB_PREFIX = "https://library.access.arlingtonva.us/login?url=https://www.proquest.com/docview/";
@@ -15,7 +15,7 @@ const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls)
 
 // results: feed id -> latest /feed/<id> response (this month + last month).
 // extra: feed id -> Map(month -> items) for months fetched with "Load older" (or all months, when searching).
-const state = { results: new Map(), extra: new Map(), items: [], paper: "All", section: "All", q: "", hits: [], notice: "",
+const state = { results: new Map(), extra: new Map(), items: [], paper: "All", section: "All", sub: "All", q: "", hits: [], notice: "",
   loading: false, loadingOlder: false, loadingAllOlder: false, searching: false,
   loadedAt: 0, failed: [], total: 0 };
 
@@ -61,14 +61,16 @@ async function loadAllOlder() {
 
 function readHash() {
   const h = new URLSearchParams(location.hash.slice(1));
-  const p = h.get("paper"), s = h.get("section");
+  const p = h.get("paper"), s = h.get("section"), sub = h.get("sub");
   state.paper = p === "NYT" || p === "WSJ" ? p : "All";
   state.section = s && isKnownSection(s) ? (canonicalSection(s, state.paper) || "All") : "All";
+  state.sub = resolveSub(state.section, sub, state.paper);
 }
 function writeHash() {
   const h = new URLSearchParams();
   if (state.paper !== "All") h.set("paper", state.paper);
   if (state.section !== "All") h.set("section", state.section);
+  if (state.sub && state.sub !== "All") h.set("sub", state.sub);
   const next = h.toString() ? "#" + h.toString() : location.pathname + location.search;
   history.replaceState(null, "", next);
 }
@@ -79,6 +81,7 @@ function card(it, now) {
   meta.append(el("span", "paper", it.paper));
   if (it.date) { const t = el("time", "when", dayLabel(it.date, now)); t.dateTime = it.date; meta.append(t); }
   if (it.section) meta.append(el("span", "section", it.section));
+  if (it.sub) meta.append(el("span", "subsection", it.sub));
   const h = el("h2");
   const link = el("a", null, it.title);
   link.href = articleHref(it); link.target = "_blank"; link.rel = "noopener noreferrer";
@@ -92,9 +95,9 @@ function card(it, now) {
 
 function visibleList() {
   const q = (state.q || "").trim();
-  let list = filterItems(state.items, state.paper, state.section);
+  let list = filterItems(state.items, state.paper, state.section, state.sub);
   if (q) list = filterByQuery(list, q);
-  if (q.length >= 3) list = mergeSearchHits(list, state.hits, state.paper, libraryLink, state.section);
+  if (q.length >= 3) list = mergeSearchHits(list, state.hits, state.paper, libraryLink, state.section, state.sub);
   return list;
 }
 
@@ -104,6 +107,7 @@ function renderSectionTabs() {
   const tabs = sectionsFor(state.items, state.paper);
   if (state.section !== "All" && !tabs.includes(state.section)) {
     state.section = "All";
+    state.sub = "All";
     writeHash();
   }
   nav.hidden = tabs.length === 0;
@@ -127,9 +131,44 @@ function renderSectionTabs() {
   }
 }
 
+function renderSubTabs() {
+  const nav = $("#subs");
+  if (!nav) return;
+  const names = subsectionsFor(state.items, state.paper, state.section);
+  if (state.sub !== "All" && !names.includes(state.sub)) {
+    state.sub = "All";
+    writeHash();
+  }
+  nav.hidden = names.length === 0;
+  if (!names.length) {
+    nav.replaceChildren();
+    return;
+  }
+  const labels = [["All", "All " + state.section], ...names.map((n) => [n, n])];
+  const have = [...nav.querySelectorAll("button")].map((b) => b.dataset.sub + ":" + b.textContent);
+  const want = labels.map(([v, t]) => v + ":" + t);
+  if (have.join("|") !== want.join("|")) {
+    nav.replaceChildren(...labels.map(([value, text]) => {
+      const b = el("button");
+      b.type = "button";
+      b.dataset.sub = value;
+      b.textContent = text;
+      return b;
+    }));
+  }
+  for (const b of nav.querySelectorAll("button")) {
+    b.setAttribute("aria-pressed", String(b.dataset.sub === state.sub));
+  }
+  const on = nav.querySelector('button[aria-pressed="true"]');
+  if (on && typeof on.scrollIntoView === "function") {
+    try { on.scrollIntoView({ inline: "nearest", block: "nearest", behavior: "instant" }); } catch { /* ignore */ }
+  }
+}
+
 function render() {
   for (const b of document.querySelectorAll("#papers button")) b.setAttribute("aria-pressed", String(b.dataset.paper === state.paper));
   renderSectionTabs();
+  renderSubTabs();
   const now = Date.now();
   const q = (state.q || "").trim();
   const list = visibleList();
@@ -243,16 +282,24 @@ function init() {
     const next = b.dataset.paper;
     state.section = resolveSection(state.section, state.paper, next);
     state.paper = next;
+    state.sub = resolveSub(state.section, state.sub, state.paper);
     writeHash(); render(); scrollTo(0, 0);
   });
   $("#sections").addEventListener("click", (e) => {
     const b = e.target.closest("button[data-section]"); if (!b) return;
-    state.section = b.dataset.section; writeHash(); render(); scrollTo(0, 0);
+    state.section = b.dataset.section;
+    state.sub = "All";
+    writeHash(); render(); scrollTo(0, 0);
   });
   $("#q").addEventListener("input", onQueryInput);
   $("#q").addEventListener("keydown", (e) => { if (e.key === "Enter") submitSearch(e); });
   $("#refresh").addEventListener("click", () => load(true));
   $("#older").addEventListener("click", loadOlder);
+  $("#subs").addEventListener("click", (e) => {
+    const b = e.target.closest("button[data-sub]"); if (!b) return;
+    state.sub = b.dataset.sub || "All";
+    writeHash(); render(); scrollTo(0, 0);
+  });
   addEventListener("hashchange", () => { readHash(); render(); });
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible" && Date.now() - state.loadedAt > 5 * 60 * 1000) load(true);

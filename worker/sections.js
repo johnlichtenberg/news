@@ -67,6 +67,8 @@ const NYT_MAP = {
   realestate: "Real Estate",
   "your-money": "Business",
   yourmoney: "Business",
+  upshot: "U.S.",
+  obituaries: "U.S.",
   crosswords: "Games",
   games: "Games",
   quiz: "Games",
@@ -157,7 +159,7 @@ const PREFIX_SECTION = {
   "15-minute lesson plan": "Other",
   "learning network": "Other",
   corrections: "Other",
-  upshot: "Other",
+  upshot: "U.S.",
   "daily briefing": "Other",
   "ask the morning": "Other",
 };
@@ -253,6 +255,89 @@ export function prefixSection(title) {
   return PREFIX_SECTION[key] || "";
 }
 
+
+// Official NYT masthead "SECTIONS" (and Opinion "TOPICS") from the public
+// subnavmenu-usa menu, fetched 2026-12-02. A path's first segment is `raw`;
+// the next segment is only treated as a subsection when it is one of these
+// official children (article slugs are ignored). Cross-links to other
+// top-level sections (Health under U.S., Science under World, and so on)
+// are not stored as subsections; those stories keep their own section tab.
+//
+// raw-only desks whose section page is a child of a parent tab:
+const NYT_RAW_SUB = {
+  upshot: { section: "U.S.", sub: "The Upshot" },
+  education: { section: "U.S.", sub: "Education" },
+  obituaries: { section: "U.S.", sub: "Obituaries" },
+  "your-money": { section: "Business", sub: "Your Money" },
+  yourmoney: { section: "Business", sub: "Your Money" },
+  dealbook: { section: "Business", sub: "DealBook" },
+  economy: { section: "Business", sub: "Economy" },
+  personaltech: { section: "Technology", sub: "Personal Tech" },
+  weddings: { section: "Style", sub: "Love" },
+  movies: { section: "Arts", sub: "Movies" },
+  theater: { section: "Arts", sub: "Theater" },
+  dance: { section: "Arts", sub: "Dance" },
+  music: { section: "Arts", sub: "Music" },
+  television: { section: "Arts", sub: "Television" },
+  artanddesign: { section: "Arts", sub: "Visual Arts" },
+};
+
+// Official child segment under a parent raw (e.g. /world/europe/, /business/dealbook/).
+const NYT_CHILD_SUB = {
+  world: {
+    africa: "Africa", americas: "Americas", asia: "Asia", australia: "Australia",
+    canada: "Canada", europe: "Europe", middleeast: "Middle East",
+  },
+  business: {
+    economy: "Economy", media: "Media", dealbook: "DealBook",
+    "energy-environment": "Energy Transition",
+  },
+  technology: { personaltech: "Personal Tech" },
+  arts: {
+    dance: "Dance", music: "Music", television: "Television", design: "Visual Arts",
+  },
+  opinion: {
+    contributors: "Guest Essays", editorials: "Editorials", letters: "Letters",
+    politics: "Politics", "international-world": "World", "business-economics": "Business",
+    technology: "Tech", environment: "Climate", health: "Health", culture: "Culture",
+  },
+  fashion: { weddings: "Love" },
+};
+
+// Newsletter prefixes that also name an official subsection.
+const PREFIX_SUB = {
+  upshot: "The Upshot",
+  dealbook: "DealBook",
+  "your money": "Your Money",
+  "canada letter": "Canada",
+};
+
+// Official section + subsection labels from a paper's URL path segments.
+export function labelsFor(paper, raw, seg) {
+  const key = String(raw || "").toLowerCase();
+  const child = String(seg || "").toLowerCase().replace(/\.html$/i, "");
+  if (!key) return { section: "", sub: "" };
+  if (paper === "WSJ") return { section: tabFor(paper, key), sub: "" };
+  if (NYT_RAW_SUB[key]) {
+    const hit = NYT_RAW_SUB[key];
+    // A raw-level desk can still have a more specific child (fashion/weddings).
+    const nested = (NYT_CHILD_SUB[key] || {})[child];
+    return { section: hit.section, sub: nested || hit.sub };
+  }
+  const section = tabFor(paper, key);
+  const sub = (NYT_CHILD_SUB[key] || {})[child] || "";
+  return { section, sub };
+}
+
+export function prefixLabels(title) {
+  const section = prefixSection(title);
+  if (!section) return { section: "", sub: "" };
+  const m = /^([^:]{1,40}):\s+\S/.exec(String(title || ""));
+  if (!m) return { section, sub: "" };
+  const key = m[1].toLowerCase().replace(/['’]/g, "").replace(/\./g, "").replace(/[^a-z0-9]+/g, " ").replace(/\s+/g, " ").trim();
+  return { section, sub: PREFIX_SUB[key] || "" };
+}
+
 export function tabFor(paper, raw) {
   const key = String(raw || "").toLowerCase();
   if (!key) return "";
@@ -285,23 +370,25 @@ function nytFromPath(path) {
     let sub = (m[6] || "").toLowerCase();
     if (sub.endsWith(".html")) sub = sub.slice(0, -5);
     // Politics is a top-level NYT section whose articles live under /us/politics/ and /us/elections/.
-    if (raw === "us" && (sub === "politics" || sub === "elections")) raw = "politics";
+    if (raw === "us" && (sub === "politics" || sub === "elections")) { raw = "politics"; sub = ""; }
     const slug = lastSeg(path);
-    return { paper: "NYT", raw, date: `${m[2]}-${m[3]}-${m[4]}`, slug, kind: m[1] || "dated" };
+    return { paper: "NYT", raw, date: `${m[2]}-${m[3]}-${m[4]}`, slug, seg: sub || "", kind: m[1] || "dated" };
   }
   if (path.startsWith("/athletic/")) {
     const d = /\/(\d{4})\/(\d{2})\/(\d{2})\//.exec(path);
-    return { paper: "NYT", raw: "athletic", date: d ? `${d[1]}-${d[2]}-${d[3]}` : "", slug: lastSeg(path), kind: "athletic" };
+    return { paper: "NYT", raw: "athletic", date: d ? `${d[1]}-${d[2]}-${d[3]}` : "", slug: lastSeg(path), seg: "", kind: "athletic" };
   }
   const parts = path.split("/").filter(Boolean);
   if (!parts.length) return null;
-  return { paper: "NYT", raw: parts[0].toLowerCase(), date: "", slug: lastSeg(path), kind: "other" };
+  const raw0 = parts[0].toLowerCase();
+  const seg0 = (parts[1] || "").toLowerCase().replace(/\.html$/i, "");
+  return { paper: "NYT", raw: raw0, date: "", slug: lastSeg(path), seg: seg0 === lastSeg(path).toLowerCase() ? "" : seg0, kind: "other" };
 }
 
 function wsjFromPath(path) {
   const parts = path.split("/").filter(Boolean);
   if (!parts.length) return null;
-  return { paper: "WSJ", raw: parts[0].toLowerCase(), date: "", slug: lastSeg(path).replace(/-[0-9a-f]{8}$/i, ""), kind: "wsj" };
+  return { paper: "WSJ", raw: parts[0].toLowerCase(), date: "", slug: lastSeg(path).replace(/-[0-9a-f]{8}$/i, ""), seg: "", kind: "wsj" };
 }
 
 function lastSeg(path) {
@@ -484,13 +571,18 @@ function pickSameRaw(list, date) {
 }
 
 // Match a ProQuest headline to a catalog entry. Returns { section, raw, how } or null.
+function labelsFromHit(paper, hit, how) {
+  const { section, sub } = labelsFor(paper, hit.raw, hit.seg);
+  return { section, sub, raw: hit.raw, seg: hit.seg || "", how, url: hit.url };
+}
+
 export function matchHeadline(title, date, paper, index) {
   if (!title || !index) return null;
   for (const v of titleVariants(title)) {
     const hit = pickSameRaw(index.titles.get(normTitle(v)), date);
-    if (hit) return { section: tabFor(paper, hit.raw), raw: hit.raw, how: "title", url: hit.url };
+    if (hit) return labelsFromHit(paper, hit, "title");
     const slugHit = pickSameRaw(index.slugs.get(normTitle(v)), date);
-    if (slugHit) return { section: tabFor(paper, slugHit.raw), raw: slugHit.raw, how: "slug-exact", url: slugHit.url };
+    if (slugHit) return labelsFromHit(paper, slugHit, "slug-exact");
   }
   const cands = [];
   const seen = new Set();
@@ -518,20 +610,36 @@ export function matchHeadline(title, date, paper, index) {
   const best = cands[0], second = cands[1];
   const same = second && best[1].raw === second[1].raw;
   if (best[0] >= 2.2 && (!second || best[0] >= second[0] + 0.3 || same)) {
-    return { section: tabFor(paper, best[1].raw), raw: best[1].raw, how: "slug-score", url: best[1].url };
+    return labelsFromHit(paper, best[1], "slug-score");
   }
   if (same && best[0] >= 2.0) {
-    return { section: tabFor(paper, best[1].raw), raw: best[1].raw, how: "slug-tied", url: best[1].url };
+    return labelsFromHit(paper, best[1], "slug-tied");
   }
   return null;
 }
 
-export function assignSection(item, index) {
-  if (!item || item.section) return item && item.section ? item.section : "";
+export function assignLabels(item, index) {
+  if (!item) return { section: "", sub: "" };
+  if (item.section) return { section: item.section, sub: item.sub || "" };
   const paper = item.paper || "";
   const found = index ? matchHeadline(item.title, item.date || "", paper, index) : null;
-  if (found && found.section) return found.section;
-  return prefixSection(item.title) || bylineSection(item.title, item.paper) || "";
+  if (found && found.section) return { section: found.section, sub: found.sub || "" };
+  const prefixed = prefixLabels(item.title);
+  if (prefixed.section) return prefixed;
+  const byline = bylineSection(item.title, item.paper);
+  return { section: byline || "", sub: "" };
+}
+
+export function assignSection(item, index) {
+  return assignLabels(item, index).section;
+}
+
+function withLabels(it, labels) {
+  if (!labels || !labels.section) return it;
+  const next = { ...it, section: labels.section };
+  if (labels.sub) next.sub = labels.sub;
+  else if ("sub" in next) delete next.sub;
+  return next;
 }
 
 // Fill missing section on a list. Does not overwrite an already stored section.
@@ -539,8 +647,7 @@ export function assignSections(items, index) {
   if (!items || !items.length) return items || [];
   return items.map((it) => {
     if (!it || it.section) return it;
-    const section = assignSection(it, index);
-    return section ? { ...it, section } : it;
+    return withLabels(it, assignLabels(it, index));
   });
 }
 
@@ -572,12 +679,19 @@ export function indexFromEntries(nytEntries, wsjEntries) {
   };
 }
 
-export function matchWithCatalog(item, catalogs) {
-  if (!item) return "";
+export function matchLabelsWithCatalog(item, catalogs) {
+  if (!item) return { section: "", sub: "" };
   const idx = catalogs && catalogs[item.paper];
   const found = idx ? matchHeadline(item.title, item.date || "", item.paper, idx) : null;
-  if (found && found.section) return found.section;
-  return prefixSection(item.title) || bylineSection(item.title, item.paper) || "";
+  if (found && found.section) return { section: found.section, sub: found.sub || "" };
+  const prefixed = prefixLabels(item.title);
+  if (prefixed.section) return prefixed;
+  const byline = bylineSection(item.title, item.paper);
+  return { section: byline || "", sub: "" };
+}
+
+export function matchWithCatalog(item, catalogs) {
+  return matchLabelsWithCatalog(item, catalogs).section;
 }
 
 export const _catalog = { memo: null, inflight: null, reset() { this.memo = null; this.inflight = null; } };
@@ -600,7 +714,7 @@ async function loadCatalogFresh(env, now, mo) {
   if (kv) {
     try {
       const cached = await kv.get(CATALOG_KEY, "json");
-      if (cached && cached.month === mo && cached.updated && now - Date.parse(cached.updated) < CATALOG_TTL_MS) {
+      if (cached && cached.v === 2 && cached.month === mo && cached.updated && now - Date.parse(cached.updated) < CATALOG_TTL_MS) {
         return thawCatalog(cached);
       }
     } catch { /* rebuild */ }
@@ -629,14 +743,14 @@ async function loadCatalogFresh(env, now, mo) {
 
 function freezeCatalog(catalog) {
   const pack = (list) => (list || []).map((e) => [
-    e.title || "", e.raw || "", e.slug || "", e.date || "",
+    e.title || "", e.raw || "", e.slug || "", e.date || "", e.seg || "",
   ]);
-  return { month: catalog.month, updated: catalog.updated, nyt: pack(catalog.entries.NYT), wsj: pack(catalog.entries.WSJ) };
+  return { v: 2, month: catalog.month, updated: catalog.updated, nyt: pack(catalog.entries.NYT), wsj: pack(catalog.entries.WSJ) };
 }
 
 function thawCatalog(cached) {
   const unpack = (paper, rows) => (rows || []).map((r) => ({
-    title: r[0], raw: r[1], slug: r[2], date: r[3], paper,
+    title: r[0], raw: r[1], slug: r[2], date: r[3], seg: r[4] || "", paper,
   }));
   return {
     month: cached.month,
@@ -666,6 +780,10 @@ export function isLegacySection(section, paper) {
   return Object.prototype.hasOwnProperty.call(LEGACY_RENAME[paper] || {}, section);
 }
 
+function sameLabels(it, labels) {
+  return (it.section || "") === (labels.section || "") && (it.sub || "") === (labels.sub || "");
+}
+
 export function applyCatalog(items, catalogs) {
   if (!items || !items.length) return items || [];
   return items.map((it) => {
@@ -673,8 +791,23 @@ export function applyCatalog(items, catalogs) {
     // Skip items that already have an official (non-legacy) label so a /feed
     // refresh does not rematch every stored headline against the full catalog.
     if (it.section && !isLegacySection(it.section, it.paper)) return it;
-    const section = matchWithCatalog(it, catalogs);
-    if (section) return it.section === section ? it : { ...it, section };
+    const labels = matchLabelsWithCatalog(it, catalogs);
+    if (labels.section) return sameLabels(it, labels) ? it : withLabels(it, labels);
+    const migrated = migrateSection(it.section, it.paper);
+    if (migrated && migrated !== it.section) return { ...it, section: migrated };
+    return it;
+  });
+}
+
+// One-shot / backfill rematch: overwrite section and subsection from the
+// official URL catalog. Never used on the live /feed path (that rematch of
+// a whole stored month is what previously exceeded the free-plan CPU limit).
+export function rematchCatalog(items, catalogs) {
+  if (!items || !items.length) return items || [];
+  return items.map((it) => {
+    if (!it) return it;
+    const labels = matchLabelsWithCatalog(it, catalogs);
+    if (labels.section) return sameLabels(it, labels) ? it : withLabels(it, labels);
     const migrated = migrateSection(it.section, it.paper);
     if (migrated && migrated !== it.section) return { ...it, section: migrated };
     return it;

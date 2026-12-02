@@ -51,7 +51,7 @@ export const SECTION_FAMILY = {
     "U.S.": ["U.S.", "Politics", "New York"],
     Business: ["Business", "Technology"],
     Arts: ["Arts", "Books"],
-    Lifestyle: ["Lifestyle", "Style", "Food", "Travel", "Magazine", "Well"],
+    Lifestyle: ["Lifestyle", "Style", "Food", "Travel", "Magazine", "Well", "Real Estate"],
     "The Athletic": ["The Athletic"],
   },
   WSJ: {
@@ -59,6 +59,36 @@ export const SECTION_FAMILY = {
     // Style and Lifestyle are separate). Only path-children are grouped here.
     Opinion: ["Opinion"],
     Business: ["Business"],
+  },
+};
+
+
+// Second-row chips under a selected NYT section. Names and order follow the
+// official nytimes.com masthead SECTIONS list (and Opinion TOPICS) from
+// subnavmenu-usa, fetched 2026-12-02. Cross-links to other top-level sections,
+// merchandising (newsletters, podcasts, columnists), and items we cannot
+// classify from the article URL path are omitted. Chips that are also
+// top-level tabs (Politics, Book Review/Books, Tech/Technology, …) keep that
+// stored section label; the rest are stored as item.sub under the parent.
+export const NYT_SUBSECTIONS = {
+  "U.S.": ["Politics", "New York", "Education", "Obituaries", "The Upshot"],
+  World: ["Africa", "Americas", "Asia", "Australia", "Canada", "Europe", "Middle East"],
+  Business: ["Tech", "Economy", "Media", "DealBook", "Personal Tech", "Energy Transition", "Your Money"],
+  Arts: ["Book Review", "Dance", "Movies", "Music", "Television", "Theater", "Visual Arts"],
+  Lifestyle: ["Well", "Travel", "Style", "Real Estate", "Food", "Love", "T Magazine"],
+  Opinion: ["Guest Essays", "Editorials", "Op-Docs", "Videos", "Letters", "Politics", "World", "Business", "Tech", "Climate", "Health", "Culture"],
+  Technology: ["Personal Tech"],
+};
+
+// Official submenu name -> stored top-level section tab, when that child is
+// already a first-class tab (so U.S. > Politics filters section=Politics).
+export const SUB_TAB_ALIAS = {
+  "U.S.": { Politics: "Politics", "New York": "New York" },
+  Business: { Tech: "Technology" },
+  Arts: { "Book Review": "Books" },
+  Lifestyle: {
+    Well: "Well", Travel: "Travel", Style: "Style",
+    "Real Estate": "Real Estate", Food: "Food", "T Magazine": "Magazine",
   },
 };
 
@@ -146,16 +176,48 @@ export function combineFeeds(results) {
       if (!raw || !raw.title || !raw.link) return;
       out.push({ paper: raw.paper || res.paper, title: raw.title, link: raw.link, doc: docId(raw.link),
         date: /^\d{4}-\d{2}-\d{2}$/.test(raw.date || "") ? raw.date : "", rank, i,
-        ...(raw.section ? { section: raw.section } : {}) });
+        ...(raw.section ? { section: raw.section } : {}), ...(raw.sub ? { sub: raw.sub } : {}) });
     });
   }
   return sortStories(out);
 }
 
-export function filterItems(items, paper = "All", section = "All") {
+export function subsectionAlias(section, sub) {
+  return ((SUB_TAB_ALIAS[section] || {})[sub]) || "";
+}
+
+export function itemMatches(item, tab, paper = "All", sub = "All") {
+  if (!item) return false;
+  if (!sectionMatches(item.section, tab, paper)) return false;
+  if (!sub || sub === "All") return true;
+  const alias = subsectionAlias(tab, sub);
+  if (alias) return item.section === alias;
+  return item.sub === sub;
+}
+
+export function filterItems(items, paper = "All", section = "All", sub = "All") {
   return (items || []).filter((it) =>
     (paper === "All" || it.paper === paper) &&
-    sectionMatches(it.section, section, paper));
+    itemMatches(it, section, paper, sub));
+}
+
+export function subsectionsFor(items, paper = "All", section = "All") {
+  if (paper !== "NYT" || !section || section === "All") return [];
+  const names = NYT_SUBSECTIONS[section] || [];
+  if (!names.length) return [];
+  const pool = (items || []).filter((it) => it && it.paper === "NYT");
+  return names.filter((name) => pool.some((it) => itemMatches(it, section, paper, name)));
+}
+
+export function isKnownSub(section, sub, paper = "NYT") {
+  if (!sub || sub === "All") return true;
+  if (paper !== "NYT") return false;
+  return (NYT_SUBSECTIONS[section] || []).includes(sub);
+}
+
+export function resolveSub(section, sub, paper) {
+  if (!sub || sub === "All") return "All";
+  return isKnownSub(section, sub, paper) ? sub : "All";
 }
 
 // Tabs to show for the current paper filter. Empty tabs are hidden. A parent tab
@@ -273,7 +335,7 @@ const PAPERS_RANK = (paper) => { const i = PAPERS.indexOf(paper); return i < 0 ?
 // Merge client-side headline matches with /search hits (which may include body-only matches and snippets).
 // Remote-only hits are turned into page items (link is built from the docview id when missing).
 // Result is filtered by paper and sorted like the main list. Never copies a `text` field.
-export function mergeSearchHits(headlineItems, hits, paper = "All", libraryLink, section = "All") {
+export function mergeSearchHits(headlineItems, hits, paper = "All", libraryLink, section = "All", sub = "All") {
   const out = new Map();
   for (const it of headlineItems || []) {
     if (!it) continue;
@@ -285,7 +347,7 @@ export function mergeSearchHits(headlineItems, hits, paper = "All", libraryLink,
     if (!hit) continue;
     if (paper !== "All" && hit.paper && hit.paper !== paper) continue;
     // Full-text hits without a known section only appear under All.
-    if (section !== "All" && hit.section && !sectionMatches(hit.section, section, paper)) continue;
+    if (section !== "All" && hit.section && !itemMatches(hit, section, paper, sub)) continue;
     const id = String(hit.id || hit.doc || "");
     if (!id) continue;
     const existing = out.get(id);
@@ -293,15 +355,17 @@ export function mergeSearchHits(headlineItems, hits, paper = "All", libraryLink,
     if (existing) {
       if (snippet) existing.snippet = snippet;
       if (!existing.section && hit.section) existing.section = hit.section;
+      if (!existing.sub && hit.sub) existing.sub = hit.sub;
       continue;
     }
     const link = hit.link || (libraryLink ? libraryLink(id) : "");
     if (!hit.title || !link) continue;
     out.set(id, { paper: hit.paper || "", title: hit.title, date: /^\d{4}-\d{2}-\d{2}$/.test(hit.date || "") ? hit.date : "",
-      link, doc: id, snippet, rank: PAPERS_RANK(hit.paper), i: 0, ...(hit.section ? { section: hit.section } : {}) });
+      link, doc: id, snippet, rank: PAPERS_RANK(hit.paper), i: 0,
+      ...(hit.section ? { section: hit.section } : {}), ...(hit.sub ? { sub: hit.sub } : {}) });
   }
   let items = [...out.values()];
   if (paper !== "All") items = items.filter((it) => it.paper === paper);
-  if (section !== "All") items = items.filter((it) => sectionMatches(it.section, section, paper));
+  if (section !== "All") items = items.filter((it) => itemMatches(it, section, paper, sub));
   return sortStories(items);
 }
