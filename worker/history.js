@@ -11,8 +11,8 @@ export const prevMonth = (m) => { const [y, mo] = m.split("-").map(Number); retu
 export const isMonth = (m) => /^\d{4}-(0[1-9]|1[0-2])$/.test(m || "");
 export const docviewId = (link) => (/\/docview\/(\d+)/.exec(link || "") || [])[1] || "";
 
-const shardKey = (feedId, month) => `hist:${feedId}:${month}`;
-const indexKey = (feedId) => `idx:${feedId}`;
+export const shardKey = (feedId, month) => `hist:${feedId}:${month}`;
+export const indexKey = (feedId) => `idx:${feedId}`;
 
 // Merge the live batch into the current month's shard. Items already stored in `older` (e.g. last month's
 // shard) are not duplicated. Order: the live batch in the feed's own order, then the shard's older items.

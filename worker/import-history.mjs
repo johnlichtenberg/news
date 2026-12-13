@@ -8,7 +8,8 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { plainText } from "./parse.js";
-import { LIBRARY_LOGIN, PROQUEST_ACCOUNT } from "./feeds.js";
+import { FEEDS, LIBRARY_LOGIN, PROQUEST_ACCOUNT } from "./feeds.js";
+import { pubText, pubKey } from "./ingest.js";
 import { isSpanishTitle, isSpanishSource } from "./lang.js";
 
 const NS = "64d4a2262065442ca10a11f79c670480";
@@ -84,7 +85,12 @@ for (const paper of ["NYT", "WSJ"]) {
     const out = `/tmp/${FEED[paper]}-${month}.json`;
     writeFileSync(out, JSON.stringify({ updated: new Date().toISOString(), items: [...items, ...add] }));
     wr(["kv", "key", "put", key, "--path", out, "--namespace-id", NS]);
-    console.log(`  wrote ${key}`);
+    // the page is served from the public copy, so refresh it with the shard
+    const feedObj = FEEDS.find((f) => f.id === FEED[paper]);
+    const pubOut = out.replace(/\.json$/, "-pub.json");
+    writeFileSync(pubOut, pubText([...items, ...add], feedObj));
+    wr(["kv", "key", "put", pubKey(FEED[paper], month), "--path", pubOut, "--namespace-id", NS]);
+    console.log(`  wrote ${key} and ${pubKey(FEED[paper], month)}`);
   }
 }
 if (bad) console.log(`ignored ${bad} malformed line(s)`);

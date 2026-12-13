@@ -13,6 +13,13 @@ ALLOWED_ORIGIN = "https://johnlichtenberg.github.io"
 binding = "NEWS_HISTORY"
 id = "64d4a2262065442ca10a11f79c670480"
 
-# Free Workers cron: refresh both feeds every 30 minutes so the history fills in.
+# Free Workers cron. Each run gets its own 10 ms CPU budget, so the work is split (see CRON_JOBS in worker.js):
+#   every 10 min, one feed per trigger (NYT at :00,:10..., WSJ at :05,:15...) -> new items spliced into stored text
+#   :26/:56 NYT and :28/:58 WSJ -> add the newest entries of that paper's public news sitemap (for section tabs)
 [triggers]
-crons = ["*/30 * * * *"]
+crons = [
+  "0,10,20,30,40,50 * * * *",
+  "5,15,25,35,45,55 * * * *",
+  "26,56 * * * *",
+  "28,58 * * * *",
+]

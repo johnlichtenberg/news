@@ -161,11 +161,12 @@ const pqCallsOf = (arr = calls) => arr.filter((u) => /feeds\.proquest\.com/.test
 const publicSectionUrl = (u) => /feeds\.proquest\.com|nytimes\.com\/sitemaps\/|rss\.nytimes\.com\/|wsj\.com\/(sitemaps|wsjsitemaps)\/|feeds\.content\.dowjones\.io\/public\/rss\//.test(u);
 let upstream = (url) => new Response(url.endsWith("2310287") ? WSJ_XML : NYT_XML, { status: 200 });
 globalThis.fetch = async (url, init) => { calls.push(String(url)); return upstream(String(url), init); };
-const { default: worker, _test } = await import("./worker.js");
+const { default: worker, _test, CRON_JOBS } = await import("./worker.js");
+const ING = await import("./ingest.js");
 // in-memory KV mock
 const kvStore = new Map(); let kvPuts = 0;
 const KV = { async get(k, type) { const v = kvStore.get(k); return v == null ? null : type === "json" ? JSON.parse(v) : v; },
-  async put(k, v) { kvPuts++; kvStore.set(k, v); } };
+  async put(k, v) { kvPuts++; kvStore.set(k, typeof v === "string" ? v : new TextDecoder().decode(v)); } };
 const TOKEN = "test-ingest-token-not-for-production";
 const env = { ALLOWED_ORIGIN: ORIGIN, NEWS_HISTORY: KV, TEXT_TOKEN: TOKEN };
 const req = (path, { origin = ORIGIN, method = "GET", headers = {}, body } = {}) => {
@@ -184,15 +185,15 @@ r = await worker.fetch(req("/feed/nyt-proquest"), env); j = await r.json();
 eq(r.status, 200); eq(j.ok, true); eq(j.paper, "NYT"); eq(j.items.length, 2); eq(j.latest, 2);
 eq(Object.keys(j.items[0]).sort(), ["date", "link", "paper", "title"], "public items: paper, headline, date, link only");
 const M = monthOf(Date.now());
-eq(kvPuts, 2, "first fetch stores this month's shard + index"); ok(kvStore.has(`hist:nyt-proquest:${M}`));
+eq(kvPuts, 4, "first fetch ingests: month shard, its public copy, month index, feed state (with the recent ids)"); ok(kvStore.has(`hist:nyt-proquest:${M}`));
 eq(JSON.parse(kvStore.get(`hist:nyt-proquest:${M}`)).items.map((i) => i.id), ["3414243596", "3414243500"]);
 eq(j.months, [M]); eq(j.loaded, [M, prevMonth(M)]); eq(j.older, []);
 eq(pqCallsOf(calls), ["https://feeds.proquest.com/rss/2310267"]);
 ok(calls.every(publicSectionUrl), "feed refresh only fetches ProQuest, public sitemaps, and official section RSS");
 ok(/max-age=300/.test(r.headers.get("Cache-Control")), "5-minute cache header");
 await worker.fetch(req("/feed/nyt-proquest"), env);
-eq(pqCallsOf(calls).length, 1, "second request served from 5-minute cache");
-eq(kvPuts, 2, "no write from cache hit");
+eq(pqCallsOf(calls).length, 1, "second request is served from stored text: no upstream fetch");
+eq(kvPuts, 4, "no write from a page request");
 r = await worker.fetch(req("/feed/wsj-proquest"), env); j = await r.json();
 eq(j.paper, "WSJ"); eq(j.items[0].title, "Nvidia Reports Faster Growth, Says Jensen Huang Won't Return as CEO");
 eq(pqCallsOf(calls).at(-1), "https://feeds.proquest.com/rss/2310287");
@@ -219,7 +220,7 @@ eq(kvPuts - putsBefore, 0, "unchanged feeds -> no KV writes");
 const NYT_XML2 = `<rss><channel><item><title>ProQuest:Brand New</title><pubDate>Nov 19, 2026</pubDate><link>https://www.proquest.com/docview/3414299999</link></item></channel></rss>`;
 upstream = (url) => new Response(url.endsWith("2310287") ? WSJ_XML : NYT_XML2, { status: 200 });
 await worker.scheduled({}, env, { waitUntil() {} });
-eq(kvPuts - putsBefore, 1, "only the changed feed's current shard is written");
+eq(kvPuts - putsBefore, 3, "only the changed feed writes: month shard, public copy, feed state");
 _test.memo.clear();
 r = await worker.fetch(req("/feed/nyt-proquest"), env); j = await r.json();
 eq(j.latest, 1); eq(j.items.map((i) => i.title), ["Brand New", "Today's Headlines: Senate", "Second; not split for NYT"], "history keeps yesterday's items");
@@ -242,32 +243,37 @@ r = await worker.fetch(req("/feed/nyt-proquest/2025-02"), env); j = await r.json
 for (const p of ["/feed/nyt-proquest/2026-13", "/feed/evil/2026-01", "/feed/nyt-proquest/2026-1"]) { r = await worker.fetch(req(p), env); eq(r.status, 404, p); }
 r = await worker.fetch(req("/feed/nyt-proquest/2026-01", { origin: "https://evil.example" }), env); eq(r.status, 403);
 
-// Español items stored in an old month are hidden when served and purged by the cron
+// Español items stored in an old month are hidden when served (the public copy is built through keepItem)
 kvStore.set("hist:nyt-proquest:2026-01", JSON.stringify({ items: [{ paper: "NYT", title: "January story", date: "2026-01-05", link: LIB(5555), id: "5555", seen: 1 },
   { paper: "NYT", title: "El gobierno de Milei enfrenta una nueva crisis", date: "2026-01-06", link: LIB(5556), id: "5556", seen: 1 }] }));
+kvStore.delete("pub:nyt-proquest:2026-01");
 r = await worker.fetch(req("/feed/nyt-proquest/2026-01"), env); j = await r.json();
 eq(j.items.map((i) => i.title), ["January story"], "Español hidden when serving a month");
 upstream = (url) => new Response(url.endsWith("2310287") ? WSJ_XML : NYT_XML2, { status: 200 });
-await worker.scheduled({}, env, { waitUntil() {} });
-eq(JSON.parse(kvStore.get("hist:nyt-proquest:2026-01")).items.map((i) => i.id), ["5555"], "cron purged Español from an old month");
 
 // upstream failure: stored history is still served (ok:false), nothing written
 _test.memo.clear();
 upstream = () => new Response("nope", { status: 503 });
 const putsFail = kvPuts;
+await worker.scheduled({}, env, { waitUntil() {} });
 r = await worker.fetch(req("/feed/nyt-proquest"), env); j = await r.json();
-eq(j.ok, false); eq(j.items.length, 3, "stale history served"); eq(kvPuts, putsFail);
+eq(j.ok, false); eq(j.items.length, 3, "stale history served"); eq(kvPuts - putsFail, 2, "only the feed state is written (one per feed)");
 ok(/max-age=30\b/.test(r.headers.get("Cache-Control")));
 
 // upstream failure: reported, not cached
 _test.memo.clear();
 upstream = () => new Response("nope", { status: 503 });
+await worker.scheduled({}, env, { waitUntil() {} });
 r = await worker.fetch(req("/feed/wsj-proquest"), env); j = await r.json();
 eq(r.status, 200); eq(j.ok, false); eq(j.items.length, 2, "WSJ history still served"); ok(/503/.test(j.error));
 ok(/max-age=30\b/.test(r.headers.get("Cache-Control")), "failures cached only briefly");
 ok(!_test.memo.has("wsj-proquest"), "failure not memoized");
 upstream = () => { throw new Error("network down"); };
-r = await worker.fetch(req("/feed/nyt-proquest"), env); j = await r.json(); eq(j.ok, false);
+await worker.scheduled({}, env, { waitUntil() {} });
+r = await worker.fetch(req("/feed/nyt-proquest"), env); j = await r.json(); eq(j.ok, false); ok(/network down/.test(j.error));
+upstream = (url) => new Response(url.endsWith("2310287") ? WSJ_XML : NYT_XML2, { status: 200 });
+await worker.scheduled({}, env, { waitUntil() {} });
+r = await worker.fetch(req("/feed/nyt-proquest"), env); j = await r.json(); eq(j.ok, true, "recovers on the next cron run"); ok(!("error" in j));
 
 // works without a KV binding (no history)
 _test.memo.clear();
@@ -731,20 +737,31 @@ _test.rate.reset();
 {
   _catalog.reset();
   _test.memo.clear();
+  const TODAY = new Date().toLocaleDateString("en-CA", { timeZone: "America/New_York" }).replace(/-/g, "/"); // the catalog keeps only recent days
   const NYT_SM = `<?xml version="1.0"?><urlset xmlns:news="http://www.google.com/schemas/sitemap-news/0.9">
-    <url><loc>https://www.nytimes.com/2026/11/18/us/politics/senate-vote.html</loc>
+    <url><loc>https://www.nytimes.com/${TODAY}/us/politics/senate-vote.html</loc>
       <news:title>Today's Headlines: Senate</news:title></url>
   </urlset>`;
   const prevUp = upstream;
   upstream = (url) => {
     if (url.includes("nytimes.com/sitemaps/")) return new Response(NYT_SM, { status: 200 });
     if (url.includes("wsj.com/")) return new Response("<urlset></urlset>", { status: 200 });
+    if (url.endsWith("2310267")) return new Response(NYT_XML, { status: 200 });
     return prevUp(url);
   };
   const env2 = { ALLOWED_ORIGIN: ORIGIN, NEWS_HISTORY: KV };
+  // the catalog cron stores the newest sitemap entries; items that arrive afterwards are labeled from it
+  await worker.scheduled({ cron: "26,56 * * * *" }, env2, { waitUntil() {} });
+  ok(kvStore.has("rcat:NYT"), "catalog cron stored the recent NYT catalog");
+  ok(!kvStore.get("rcat:NYT").includes("nytimes.com"), "stored catalog has no publisher URLs");
+  const NYT_XML3 = NYT_XML.replace("</channel>", '<item><title>ProQuest:Today<![CDATA[&]]>#39;s Headlines: Senate</title><pubDate>Nov 18, 2026</pubDate><link>https://www.proquest.com/docview/3414243596</link></item><item><title>ProQuest:Senate Vote Aftermath</title><pubDate>Nov 18, 2026</pubDate><link>https://www.proquest.com/docview/3414244001</link></item></channel>');
+  const before3 = upstream;
+  upstream = (url) => url.endsWith("2310267") ? new Response('<rss><channel><item><title>ProQuest:Senate Vote Aftermath</title><pubDate>Nov 18, 2026</pubDate><link>https://www.proquest.com/docview/3414244001</link></item></channel></rss>', { status: 200 }) : before3(url);
+  kvStore.set("rcat:NYT", kvStore.get("rcat:NYT").replace('"entries":[', '"entries":[["Senate Vote Aftermath","politics","senate-vote-aftermath","' + new Date().toLocaleDateString("en-CA", { timeZone: "America/New_York" }) + '","","senate vote aftermath","senate vote aftermath",["senat","vote","aftermath"]],'));
+  await worker.scheduled({ cron: "0,10,20,30,40,50 * * * *" }, env2, { waitUntil() {} });
   const rSec = await worker.fetch(req("/feed/nyt-proquest"), env2);
   const jSec = await rSec.json();
-  ok(jSec.items.some((i) => i.title.includes("Senate") && i.section === "Politics"), "live item gets Politics from the NYT URL path");
+  ok(jSec.items.some((i) => i.title === "Senate Vote Aftermath" && i.section === "Politics"), "new item gets Politics from the NYT URL path: " + JSON.stringify(jSec.items.slice(0, 2)));
   ok(!JSON.stringify(jSec).includes("nytimes.com"), "public feed JSON has no publisher URLs");
   ok(!JSON.stringify(jSec).includes("wsj.com"), "public feed JSON has no WSJ URLs");
   upstream = prevUp;
@@ -752,5 +769,120 @@ _test.rate.reset();
   _test.memo.clear();
 }
 
+
+// --- cheap-CPU pipeline: ingest splices text, pages only concatenate stored text ---
+{
+  const store = new Map(); let puts = 0, failPub = false;
+  const kv = { async get(k, t) { const v = store.get(k); return v == null ? null : (t === "json" || (t && t.type === "json")) ? JSON.parse(v) : v; },
+    async put(k, v) { if (failPub && k.startsWith("pub:")) throw new Error("kv down"); puts++; store.set(k, typeof v === "string" ? v : new TextDecoder().decode(v)); } };
+  const e = { ALLOWED_ORIGIN: ORIGIN, NEWS_HISTORY: kv };
+  const feed = FEEDS[0];
+  const rss = (items) => '<rss><channel>' + items.map(([id, t, d]) => '<item><title>ProQuest:' + t + '</title><pubDate>' + (d || "Dec 12, 2026") + '</pubDate><link>' + LIB(id) + '</link></item>').join("") + '</channel></rss>';
+  const NOW = Date.parse("2026-12-12T15:00:00Z"), MON = "2026-12";
+  upstream = () => new Response(rss([[900003, "Third"], [900002, "Second"], [900001, "First"]]), { status: 200 });
+  const live = [];
+  const was = globalThis.fetch; globalThis.fetch = async (u, i) => { live.push(String(u)); return upstream(String(u), i); };
+
+  let st = await ING.ingestFeed(feed, e, NOW);
+  eq([st.ok, st.added, st.writes], [true, 3, 4], "first run: shard, public copy, month index, state");
+  const stored = () => JSON.parse(store.get("hist:nyt-proquest:" + MON)).items;
+  const pubNow = () => JSON.parse(store.get("pub:nyt-proquest:" + MON));
+  eq(stored().map((i) => i.id), ["900003", "900002", "900001"], "feed order kept");
+  eq(pubNow(), ING.publicItems(stored()), "public copy == projection of the stored shard");
+  eq(JSON.parse(store.get("idx:nyt-proquest")).months, [MON]);
+
+  st = await ING.ingestFeed(feed, e, NOW + 600000);
+  eq([st.added, st.writes], [0, 0], "nothing new: no KV writes at all");
+  upstream = () => new Response(rss([[900005, "Fifth"], [900004, "Fourth"], [900003, "Third"], [900002, "Second"]]), { status: 200 });
+  st = await ING.ingestFeed(feed, e, NOW + 1200000);
+  eq([st.added, st.writes], [2, 3], "two new items: shard, public copy, state");
+  eq(stored().map((i) => i.id), ["900005", "900004", "900003", "900002", "900001"], "new items go in front, older ones are kept");
+  eq(pubNow(), ING.publicItems(stored()), "public copy still equals the stored projection");
+  ok(stored().every((i) => i.seen && i.id), "stored items keep id and seen");
+  ok(!JSON.stringify(pubNow()).includes('"seen"') && !JSON.stringify(pubNow()).includes('"id"'), "public copy has no id/seen");
+
+  // titles that look like JSON never confuse the text scan
+  upstream = () => new Response(rss([[900006, 'He said "id":"900001" and more'], [900005, "Fifth"]]), { status: 200 });
+  st = await ING.ingestFeed(feed, e, NOW + 1800000);
+  eq(st.added, 1); eq(stored()[0].title, 'He said "id":"900001" and more');
+  upstream = () => new Response(rss([[900006, 'He said "id":"900001" and more']]), { status: 200 });
+  st = await ING.ingestFeed(feed, e, NOW + 2400000); eq(st.added, 0);
+
+  // Español never stored
+  upstream = () => new Response(rss([[900007, "El gobierno de Milei enfrenta una nueva crisis"]]), { status: 200 });
+  st = await ING.ingestFeed(feed, e, NOW + 3000000); eq(st.added, 0, "Español item not stored");
+
+  // a month that has no shard yet (rollover) starts a new one and extends the index
+  upstream = () => new Response(rss([[900008, "January first"]]), { status: 200 });
+  const JAN = Date.parse("2027-01-02T15:00:00Z");
+  st = await ING.ingestFeed(feed, e, JAN);
+  eq(st.added, 1); eq(JSON.parse(store.get("idx:nyt-proquest")).months, ["2027-01", MON]);
+  eq(JSON.parse(store.get("pub:nyt-proquest:2027-01")).length, 1);
+  // early in a month, items already stored under last month are not stored twice
+  upstream = () => new Response(rss([[900008, "January first"], [900006, 'He said "id":"900001" and more']]), { status: 200 });
+  st = await ING.ingestFeed(feed, e, JAN + 600000); eq(st.added, 0, "ids from last month's shard are known");
+
+  // page text: the feed response is concatenated stored text with the same fields as before
+  const res = await ING.feedResponse(feed, e, NOW + 3600000);
+  const body = JSON.parse(new TextDecoder().decode(res.body));
+  eq(Object.keys(body).sort(), ["fetched", "id", "items", "latest", "loaded", "months", "ok", "older", "paper"]);
+  eq(body.items.length, 6); eq(body.loaded, ["2026-12", "2026-11"]);
+  eq(JSON.parse(new TextDecoder().decode(await ING.monthResponse(feed, e, MON))).items.length, 6);
+
+  // a failed write of the public copy is repaired by the next run
+  failPub = true;
+  upstream = () => new Response(rss([[900010, "Tenth"]]), { status: 200 });
+  st = await ING.ingestFeed(feed, e, NOW + 7200000); eq(st.added, 1);
+  eq(JSON.parse(store.get("meta:nyt-proquest")).rebuild, true, "flagged for rebuild");
+  failPub = false;
+  upstream = () => new Response(rss([[900010, "Tenth"]]), { status: 200 });
+  await ING.ingestFeed(feed, e, NOW + 7800000);
+  eq(pubNow(), ING.publicItems(stored()), "public copy rebuilt from the stored shard");
+  ok(!JSON.parse(store.get("meta:nyt-proquest")).rebuild, "rebuild flag cleared");
+
+  // the recent-ids sidecar is only a cache: deleted, or out of date, it never makes an id stored twice
+  { const m = JSON.parse(store.get("meta:nyt-proquest")); delete m.ids; delete m.unl; store.set("meta:nyt-proquest", JSON.stringify(m)); }
+  upstream = () => new Response(rss([[900010, "Tenth"], [900009, "Ninth"]]), { status: 200 });
+  const countBefore = stored().length;
+  st = await ING.ingestFeed(feed, e, NOW + 7000000);
+  eq(stored().length - countBefore, st.added); ok(stored().filter((i) => i.id === "900010").length <= 1, "no duplicate after the sidecar was lost");
+  { const m = JSON.parse(store.get("meta:nyt-proquest")); m.ids = []; m.unl = []; store.set("meta:nyt-proquest", JSON.stringify(m)); }
+  st = await ING.ingestFeed(feed, e, NOW + 7100000);
+  eq(new Set(stored().map((i) => i.id)).size, stored().length, "stale sidecar: shard still has no duplicate ids");
+  eq(pubNow(), ING.publicItems(stored()), "public copy still matches after sidecar recovery");
+  // an empty month shard can be spliced into
+  store.set("hist:nyt-proquest:2027-02", JSON.stringify({ updated: "x", items: [] })); store.set("pub:nyt-proquest:2027-02", "[]");
+  upstream = () => new Response(rss([[900020, "February first"]]), { status: 200 });
+  st = await ING.ingestFeed(feed, e, Date.parse("2027-02-10T15:00:00Z"));
+  eq(JSON.parse(store.get("hist:nyt-proquest:2027-02")).items.map((i) => i.id), ["900020"]);
+  eq(JSON.parse(store.get("pub:nyt-proquest:2027-02")).length, 1);
+
+  // cron triggers: one feed (or one catalog) per run
+  live.length = 0;
+  await worker.scheduled({ cron: "5,15,25,35,45,55 * * * *" }, e, { waitUntil() {} });
+  eq(live.filter((u) => /proquest/.test(u)), ["https://feeds.proquest.com/rss/2310287"], "WSJ trigger fetches only the WSJ feed");
+  eq(Object.keys(CRON_JOBS).length, 4);
+  const toml = (await import("node:fs")).readFileSync(new URL("./wrangler.toml", import.meta.url), "utf8");
+  for (const c of Object.keys(CRON_JOBS)) ok(toml.includes('"' + c + '"'), "wrangler.toml has trigger " + c);
+
+  // recent catalog: only new sitemap entries are added, nothing is written when there are none
+  const D2 = new Date().toLocaleDateString("en-CA", { timeZone: "America/New_York" }).replace(/-/g, "/");
+  const SM = (n) => '<urlset xmlns:news="x">' + Array.from({ length: n }, (_, i) => '<url><loc>https://www.nytimes.com/' + D2 + '/world/europe/story-number-' + i + '-here.html</loc><news:title>Story number ' + i + ' here</news:title></url>').join("") + '</urlset>';
+  upstream = () => new Response(SM(3), { status: 200 });
+  const before = puts;
+  eq((await ING.refreshRecentCatalog("NYT", e, Date.now())).added, 3); eq(puts - before, 1);
+  eq((await ING.refreshRecentCatalog("NYT", e, Date.now())).added, 0); eq(puts - before, 1, "no new entries: no write");
+  upstream = () => new Response(SM(5), { status: 200 });
+  eq((await ING.refreshRecentCatalog("NYT", e, Date.now())).added, 2);
+  eq(JSON.parse(store.get("rcat:NYT")).entries.length, 5);
+  const ix = await ING.loadRecentIndex(kv, "NYT");
+  eq(ix.titles.size, 5, "index rebuilt from stored keys");
+  eq(matchHeadline("Story number 4 here", "", "NYT", ix).section, "World");
+  // search hits get stored sections without parsing a month
+  const hits = await ING.sectionsForHits(kv, [{ id: "900010", paper: "NYT", date: "2026-12-12" }]);
+  eq(hits.size, 0, "unlabeled stored item -> no stored section");
+  globalThis.fetch = was;
+  globalThis.fetch = async (url, init) => { calls.push(String(url)); return upstream(String(url), init); };
+}
 
 console.log(`worker tests: ${n} passed`);

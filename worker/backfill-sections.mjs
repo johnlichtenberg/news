@@ -5,6 +5,7 @@ import { writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { FEEDS } from "./feeds.js";
+import { pubText, pubKey } from "./ingest.js";
 import { parseUrlset, parseRssEntries, indexFromEntries, rematchCatalog, catalogMonthUrl, NEWS_SITEMAPS, OFFICIAL_RSS } from "./sections.js";
 
 const NS = "64d4a2262065442ca10a11f79c670480";
@@ -166,7 +167,11 @@ for (const feed of FEEDS) {
       const out = `/tmp/news-${feed.id}-${month}.json`;
       writeFileSync(out, JSON.stringify({ updated: new Date().toISOString(), items }));
       wr(["kv", "key", "put", key, "--path", out, "--namespace-id", NS]);
-      console.log("  wrote", key);
+      // the page is served from the public copy, so refresh it with the shard
+      const pubOut = out.replace(/\.json$/, "-pub.json");
+      writeFileSync(pubOut, pubText(items, feed));
+      wr(["kv", "key", "put", pubKey(feed.id, month), "--path", pubOut, "--namespace-id", NS]);
+      console.log("  wrote", key, "and", pubKey(feed.id, month));
     }
   }
 }

@@ -29,8 +29,10 @@ export function plainText(raw, max = 500) {
   return s;
 }
 
+const TAG_RES = new Map();
 function tag(block, name) {
-  const re = new RegExp("<" + name + "(?:\\s[^>]*)?>([\\s\\S]*?)</" + name + "\\s*>", "i");
+  let re = TAG_RES.get(name);
+  if (!re) { re = new RegExp("<" + name + "(?:\\s[^>]*)?>([\\s\\S]*?)</" + name + "\\s*>", "i"); TAG_RES.set(name, re); }
   const m = block.match(re);
   return m ? m[1] : "";
 }
@@ -80,22 +82,32 @@ export function proquestLink(raw) {
   return `${LIBRARY_LOGIN}https://www.proquest.com/docview/${m[1]}?accountid=${PROQUEST_ACCOUNT}`;
 }
 
-export function parseProquest(xml, feed, limit = 100) {
+// known (optional Set of docview ids already stored): those items are skipped before any other work, but still
+// count toward the limit and the duplicate check, so the rest of the result is the same as without it.
+// out.skipped says how many were skipped that way.
+export function parseProquest(xml, feed, limit = 100, known = null) {
   const out = [], seen = new Set();
+  let skipped = 0;
   const items = String(xml || "").match(/<item(?:\s[^>]*)?>[\s\S]*?<\/item\s*>/gi) || [];
   for (const block of items) {
-    if (out.length >= limit) break;
+    if (out.length + skipped >= limit) break;
+    const link = proquestLink(tag(block, "link"));
+    if (!link) continue; // skips the "View ProQuest search results" item
+    if (known && !seen.has(link)) {
+      const id = /\/docview\/(\d+)/.exec(link);
+      if (id && known.has(id[1])) { seen.add(link); skipped++; continue; }
+    }
     let title = plainText(tag(block, "title"), 600).replace(/^ProQuest:\s*/i, "");
     if (feed.subheadSep && title.includes(feed.subheadSep)) title = title.slice(0, title.indexOf(feed.subheadSep)).trim();
     if (title.length > 300) title = title.slice(0, 299).replace(/\s+\S*$/, "") + "\u2026";
-    const link = proquestLink(tag(block, "link"));
-    if (!title || !link) continue; // skips the "View ProQuest search results" item
+    if (!title) continue;
     if (feed.excludeSpanish && isSpanishTitle(title)) continue; // NYT en Español
     if (seen.has(link)) continue;
     seen.add(link);
     const pub = tag(block, "pubDate"), ts = proquestTs(pub);
     out.push({ paper: feed.paper, title, date: proquestDate(pub), ...(ts ? { ts } : {}), link });
   }
+  Object.defineProperty(out, "skipped", { value: skipped, enumerable: false });
   return out;
 }
 

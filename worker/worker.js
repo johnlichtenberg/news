@@ -7,13 +7,22 @@
 // GET /go?id=<docviewId> signs in via EZproxy and 302s the browser to a connect ticket (PIN never in the page).
 import { FEEDS } from "./feeds.js";
 import { parseProquest, keepItem } from "./parse.js";
-import { storeBatch, readShard, readIndex, purgeShard, monthOf, isMonth, changed } from "./history.js";
+import { storeBatch, readShard, readIndex, purgeShard, monthOf, prevMonth, isMonth, changed } from "./history.js";
 import { bearerToken, timingSafeEqual, rateLimited, normalizeId, normalizeText, putArticleText, runSearch, loadHeadlines, MIN_QUERY, MAX_QUERY, MAX_TEXT, _rate } from "./search.js";
 import { liveSearch, _live, ezproxyConnectTicket, originAllowed, libraryLink as libraryGoFallback } from "./proquest.js";
 import { loadCatalog, applyCatalog } from "./sections.js";
+import { publicItems, ingestFeed, refreshRecentCatalog, feedResponse, monthResponse, loadRecentIndex, sectionsForHits } from "./ingest.js";
+import { matchLabelsWithCatalog } from "./sections.js";
 
 const TTL = 300; // seconds
 const BY_ID = new Map(FEEDS.map((f) => [f.id, f]));
+// Keep in step with [triggers] crons in wrangler.toml.
+export const CRON_JOBS = {
+  "0,10,20,30,40,50 * * * *": { ingest: "nyt-proquest" },
+  "5,15,25,35,45,55 * * * *": { ingest: "wsj-proquest" },
+  "26,56 * * * *": { catalog: "NYT" },
+  "28,58 * * * *": { catalog: "WSJ" },
+};
 const memo = new Map(); // per-isolate cache: id -> { at, body }
 const stats = { writes: 0 };
 
@@ -32,31 +41,43 @@ function json(obj, status, headers, maxAge = TTL) {
   });
 }
 
+// A body that is already JSON (stored bytes, concatenated): no parse, no stringify.
+function rawJson(text, status, headers, maxAge = TTL) {
+  const cache = maxAge === 0 || status !== 200 ? "no-store" : "public, max-age=" + maxAge;
+  return new Response(text, { status, headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": cache, ...headers } });
+}
+
 function clientKey(request) {
   return request.headers.get("CF-Connecting-IP") || request.headers.get("X-Forwarded-For") || "anon";
 }
 
 
+// Search hits that came back without a section: use the section stored for that headline, else the recent catalog.
+// (No whole-month parse and no catalog build: both blew the free-plan CPU limit.)
 async function enrichSearchSections(env, items) {
   if (!items || !items.length) return items || [];
-  const byId = new Map();
+  const kv = env.NEWS_HISTORY;
+  // Only hits from this month or last month are looked up in storage: older months are hundreds of KB each and
+  // scanning them blew the free-plan CPU limit. Older hits keep whatever section the search itself returned.
+  const recent = new Set([monthOf(Date.now()), prevMonth(monthOf(Date.now()))]);
+  const stored = new Map();
   try {
-    if (env.NEWS_HISTORY) {
-      for (const h of await loadHeadlines(env.NEWS_HISTORY)) {
-        if (h && h.id && h.section) byId.set(String(h.id), { section: h.section, ...(h.sub ? { sub: h.sub } : {}) });
-      }
-    }
+    for (const [id, v] of await sectionsForHits(kv, items.filter((it) => it && recent.has(String(it.date || "").slice(0, 7))))) stored.set(id, v);
   } catch { /* headlines unavailable */ }
-  let catalog = null;
-  try { catalog = await loadCatalog(env); } catch { catalog = null; }
+  const needs = items.some((it) => it && !it.section && recent.has(String(it.date || "").slice(0, 7)) && !stored.get(String(it.id)));
+  const idx = {};
+  if (needs && kv) {
+    for (const paper of ["NYT", "WSJ"]) {
+      try { const ix = await loadRecentIndex(kv, paper); if (ix) idx[paper] = ix; } catch { /* none */ }
+    }
+  }
   return items.map((it) => {
     if (!it || it.section) return it;
-    if (it.id && byId.get(String(it.id))) return { ...it, ...byId.get(String(it.id)) };
-    if (catalog && catalog.ok) {
-      const filled = applyCatalog([it], catalog)[0];
-      if (filled && filled.section) return filled;
-    }
-    return it;
+    const hit = it.id && stored.get(String(it.id));
+    if (hit) return { ...it, ...hit };
+    if (!recent.has(String(it.date || "").slice(0, 7))) return it;
+    const l = matchLabelsWithCatalog(it, idx);
+    return l.section ? { ...it, section: l.section, ...(l.sub ? { sub: l.sub } : {}) } : it;
   });
 }
 
@@ -132,13 +153,6 @@ async function handlePostText(request, env, h) {
   return json({ ok: true, id: st.id, month: st.month, found: st.found }, 200, h, 0);
 }
 
-// Items stored while the feed's dates could not be read fall back to the ET day they were first seen.
-const seenDay = new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit" });
-// ts (ISO pubDate timestamp) is included only when the feed gave one.
-const publicItems = (items) => items.map(({ paper, title, date, ts, section, sub, link, seen }) =>
-  ({ paper, title, date: date || (Number.isFinite(seen) ? seenDay.format(seen) : null), ...(ts ? { ts } : {}),
-    ...(section ? { section } : {}), ...(sub ? { sub } : {}), link }));
-
 // Fetch one feed, merge into history (writes only the current month's shard, only if changed) and return
 // the recent history: this month's and last month's shards, plus the list of all stored months.
 export async function refreshFeed(feed, env, now = Date.now(), { force = false } = {}) {
@@ -185,7 +199,7 @@ export async function refreshFeed(feed, env, now = Date.now(), { force = false }
 }
 
 export default {
-  async fetch(request, env = {}) {
+  async fetch(request, env = {}, ctx) {
     const url = new URL(request.url);
     const { ok, h } = cors(env, request.headers.get("Origin"));
     if (request.method === "OPTIONS") {
@@ -208,32 +222,39 @@ export default {
     if (mm) {
       const feed = BY_ID.get(mm[1]);
       if (!feed || !isMonth(mm[2])) return json({ error: "unknown feed or month" }, 404, h);
-      const kv = env.NEWS_HISTORY;
-      const [items, months] = await Promise.all([readShard(kv, feed.id, mm[2]), readIndex(kv, feed.id)]);
       const past = mm[2] < monthOf(Date.now());
-      return json({ id: feed.id, paper: feed.paper, ok: true, month: mm[2], months, items: publicItems(items.filter(keepItem(feed))) }, 200, h, past ? 3600 : TTL);
+      return rawJson(await monthResponse(feed, env, mm[2]), 200, h, past ? 3600 : TTL);
     }
     const m = url.pathname.match(/^\/feed\/([a-z0-9-]{1,40})$/);
     if (m) {
       const feed = BY_ID.get(m[1]);
       if (!feed) return json({ error: "unknown feed" }, 404, h);
+      // Served from stored text that the cron keeps current. Without a KV binding (or if storage fails) fetch it live.
+      if (env.NEWS_HISTORY) {
+        try {
+          let res = await feedResponse(feed, env, Date.now());
+          if (!res) { await ingestFeed(feed, env, Date.now()); res = await feedResponse(feed, env, Date.now()); }
+          if (res) return rawJson(res.body, 200, h, res.ok ? TTL : 30);
+        } catch { /* fall through to a live fetch */ }
+      }
       const body = await refreshFeed(feed, env, Date.now());
       return json(body, 200, h, body.ok ? TTL : 30);
     }
     return json({ error: "not found" }, 404, h);
   },
 
-  // Free cron trigger (wrangler.toml): refresh both feeds so history fills in between visits.
-  // It also purges excluded items (NYT en Español) from older stored months; writes only when one is removed.
+  // Free cron triggers (wrangler.toml; each run gets its own 10 ms CPU budget, so the work is split):
+  //   ingest runs fetch ONE feed every 10 minutes and splice the few new items into the stored text;
+  //   catalog runs add the newest entries of that paper's news sitemap (for section tabs) twice an hour.
+  // A trigger this code does not know (a manual or test run) ingests both feeds.
   async scheduled(event, env, ctx) {
     const now = Date.now();
-    const work = Promise.all(FEEDS.map(async (f) => {
-      await refreshFeed(f, env, now, { force: true });
-      if (f.excludeSpanish && env.NEWS_HISTORY) {
-        const months = (await readIndex(env.NEWS_HISTORY, f.id)).filter((m) => m !== monthOf(now));
-        for (const m of months) stats.purged = (stats.purged || 0) + await purgeShard(env.NEWS_HISTORY, f.id, m, keepItem(f), now);
-      }
-    }));
+    const job = CRON_JOBS[event && event.cron];
+    const work = (async () => {
+      if (job && job.catalog) await refreshRecentCatalog(job.catalog, env, now);
+      else if (job) await ingestFeed(BY_ID.get(job.ingest), env, now);
+      else for (const f of FEEDS) await ingestFeed(f, env, now);
+    })();
     if (ctx && ctx.waitUntil) ctx.waitUntil(work);
     await work;
   },

@@ -21,8 +21,8 @@ A small personal headlines page: https://johnlichtenberg.github.io/news/
 - NYT en Español items are never shown or stored. The ProQuest feed has no language, source or section field for
   them (they're listed as "New York Times (Online)" like the rest), so `worker/lang.js` detects them from the
   headline: Spanish function words, ¿/¡ and accented letters, after removing Spanish place names common in English
-  headlines (Los Angeles, El Paso, La Niña…). The Worker drops them from the live feed, removes any already stored
-  in the current month on the next refresh, hides them when serving any month, and the cron purges older months.
+  headlines (Los Angeles, El Paso, La Niña…). The Worker drops them from the live feed before anything is stored, and the public copy
+  of every month is built through the same filter (`worker/seed-pub.mjs` also purges any old stored one).
 - Section tabs come from the papers' own official URLs, not from a guessed topic and not from ProQuest. The alert feeds have no section field and only link to docview pages, so the Worker matches each headline to public NYT and WSJ news sitemaps, official section RSS, and monthly sitemaps (URL slugs). The stored tab is the official nav label for that URL path (for example NYT `/us/politics/` is Politics, `/nyregion/` is New York, `/technology/` is Technology; WSJ `/finance/` is Markets & Finance, `/economy/` is Economy, `/personal-finance/` is Personal Finance). Items that cannot be matched appear only under All, unless a labeled newsletter prefix (DealBook, N.Y. Today, On Tech, Daily Briefing…) or an official NYT Opinion columnist suffix names a desk. Publisher URLs never appear on the page or in the public API. The NYT Article Search API is not used (it would need a personal signup).
 - The public page and the repo store only headline, date, optional section and subsection, and article link. Article text, when a fetcher
   has posted it, is kept privately in Workers KV (`text:<docviewId>`) and is used only for `/search`.
@@ -38,7 +38,7 @@ A small personal headlines page: https://johnlichtenberg.github.io/news/
   feeds in `worker/feeds.js`, parses them to JSON, and allows only `https://johnlichtenberg.github.io`.
   Results are cached for 5 minutes.
   - `GET /feeds` lists the feed ids.
-  - `GET /feed/<id>` refreshes the feed and returns this month's and last month's history
+  - `GET /feed/<id>` returns this month's and last month's history from storage (the cron keeps it current)
     (`items`: paper, title, date, optional `ts` (ISO pubDate), optional `section`, optional `sub`, link; `latest`: items in the live feed now; `months`: all stored months;
     `older`: months not included, for "Load older").
   - `GET /feed/<id>/<YYYY-MM>` returns one stored month (no upstream fetch).
@@ -58,12 +58,29 @@ A small personal headlines page: https://johnlichtenberg.github.io/news/
     so `/search` does not need a KV read per article. These keys are never served in full.
   - Each fetch merges the live batch into the current month's shard only, and writes only when it changed. The
     index is written once per feed per month. If ProQuest is down, the stored history is still served.
-- Free Workers cron `*/30 * * * *` (every 30 minutes, UTC) refreshes both feeds so history fills in between visits.
+- Free Workers cron (4 triggers, see `CRON_JOBS` in worker.js). Cloudflare's free plan gives every request and every cron run
+  10 ms of CPU, so nothing big is parsed or built on a request any more:
+  - `hist:<feed>:<month>` stays the source of truth, but a run never parses it. `pub:<feed>:<month>` is the same month as the
+    public JSON array the page receives. `meta:<feed>` holds the last fetch's state and the newest docview ids
+    (`ids`, `unl` = stored without a section), so a run that finds nothing new reads no month at all.
+  - Ingest, every 10 minutes, one feed per trigger (NYT at :00, :10, ...; WSJ at :05, :15, ...): fetch the ProQuest feed,
+    skip ids already stored, label the new ones, and splice them in front of the stored bytes of `hist` and `pub`
+    (nothing else is decoded or re-encoded). Items stored without a section get patched in place once a later catalog
+    run can label them.
+  - Catalog, at :26/:56 (NYT) and :28/:58 (WSJ): add the newest entries of that paper's public news sitemap to
+    `rcat:<paper>` (only the last 5 days, with pre-normalized match keys, no publisher URLs). Section tabs for new items
+    are matched against this small catalog. The month-wide sitemap match is the box script
+    `node worker/backfill-sections.mjs --write`, which also refreshes the public copy.
+  - `GET /feed/<id>` and `/feed/<id>/<month>` only concatenate stored bytes (about 3 ms). They never fetch upstream, so the
+    page is at most ~10 minutes behind ProQuest (plus the 5-minute cache). `/search` fills in a missing section from the stored
+    shard or the recent catalog. Without a KV binding (tests, local runs) `/feed/<id>` still fetches live.
+  - After editing `hist:` by hand or with a script, refresh `pub:` with `node worker/seed-pub.mjs --write`
+    (also seeds `meta:` and `rcat:`; dry run without `--write`).
   The page also refreshes when opened, on the Refresh button, and when you come back to the tab after 5 minutes.
-- KV write budget (free tier 1,000/day): writes happen only when a feed's content changes. Upper bound per feed is
-  one per 5-minute cache window plus one per cron run (288 + 48), i.e. at most ~672/day for both feeds even if
-  the feeds changed constantly (+2 index writes a month); in practice it's a handful per day (one per new ProQuest
-  batch). Size: roughly 250 bytes per headline, so even 2,000 headlines a month per feed is ~0.5 MB per shard.
+- KV write budget (free tier 1,000/day): a feed writes (shard, public copy, state) only when ProQuest delivered something
+  new, plus the state about once an hour; ProQuest delivers in batches, so that is a few dozen runs a day per feed. The
+  catalogs write only when the sitemap has entries that are not stored yet (at most 96 a day).
+  Size: roughly 250 bytes per headline, so even 2,000 headlines a month per feed is ~0.5 MB per shard.
 
 ## Importing a day's headlines
 

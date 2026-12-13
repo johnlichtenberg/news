@@ -189,16 +189,20 @@ export function etDay(isoOrMs) {
   return Number.isFinite(t) ? ET_DAY.format(t) : "";
 }
 
+// Same result as the original seven-pass version; passes that cannot match are skipped (free-plan CPU time).
+const NON_ASCII = /[^\x00-\x7f]/;
 export function normTitle(s) {
   let t = String(s || "");
-  t = t.replace(/&amp;/gi, "and").replace(/&nbsp;/gi, " ").replace(/&#(?:x[0-9a-f]+|\d+);/gi, " ");
-  t = t.replace(/[\u2018\u2019]/g, "'").replace(/[\u201c\u201d]/g, '"');
-  t = t.replace(/[\u2013\u2014]/g, "-").replace(/\u00a0/g, " ");
-  t = t.replace(/&/g, " and ").toLowerCase();
+  if (t.includes("&")) t = t.replace(/&amp;/gi, "and").replace(/&nbsp;/gi, " ").replace(/&#(?:x[0-9a-f]+|\d+);/gi, " ");
+  if (NON_ASCII.test(t)) {
+    t = t.replace(/[\u2018\u2019]/g, "'").replace(/[\u201c\u201d]/g, '"');
+    t = t.replace(/[\u2013\u2014]/g, "-").replace(/\u00a0/g, " ");
+  }
+  if (t.includes("&")) t = t.replace(/&/g, " and ");
+  t = t.toLowerCase();
   // U.S., A.I., D.N.C., N.Y. -> us, ai, dnc, ny so they match slugs.
-  t = t.replace(/\b(?:[a-z]\.)+[a-z]\.?/g, (m) => m.replace(/\./g, ""));
-  t = t.replace(/[^a-z0-9]+/g, " ").replace(/\s+/g, " ").trim();
-  return t;
+  if (t.includes(".")) t = t.replace(/\b(?:[a-z]\.)+[a-z]\.?/g, (m) => m.replace(/\./g, ""));
+  return t.replace(/[^a-z0-9]+/g, " ").trim();
 }
 
 function stem(w) {
@@ -403,22 +407,34 @@ export function parseLocs(xml) {
   return [...String(xml || "").matchAll(/<loc>([^<]+)<\/loc>/gi)].map((m) => decodeXml(m[1].trim()));
 }
 
-function decodeXml(s) {
+export function decodeXml(s) {
   return s.replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'");
 }
 
+const TAG_RES = new Map();
 function tagText(block, name) {
-  const m = new RegExp(`<${name}(?:\\s[^>]*)?>([^<]*)</${name}\\s*>`, "i").exec(block);
+  let re = TAG_RES.get(name);
+  if (!re) { re = new RegExp(`<${name}(?:\\s[^>]*)?>([^<]*)</${name}\\s*>`, "i"); TAG_RES.set(name, re); }
+  const m = re.exec(block);
   return m ? decodeXml(m[1].trim()) : "";
 }
 
 // urlset (monthly or Google news sitemap) -> catalog entries.
-export function parseUrlset(xml, paper) {
+// skipSlug (optional): called with the URL's slug before anything else is parsed; true skips the entry.
+export function quickSlug(url, paper) {
+  const path = String(url).replace(/^https?:\/\/[^/]+/i, "").replace(/[?#].*$/, "").replace(/\/+$/, "");
+  let seg = path.slice(path.lastIndexOf("/") + 1);
+  if (seg.endsWith(".html")) seg = seg.slice(0, -5);
+  return paper === "WSJ" ? seg.replace(/-[0-9a-f]{8}$/i, "") : seg;
+}
+
+export function parseUrlset(xml, paper, skipSlug) {
   const out = [];
   const blocks = String(xml || "").match(/<url\b[\s\S]*?<\/url\s*>/gi) || [];
   for (const block of blocks) {
     const url = tagText(block, "loc");
     if (!url) continue;
+    if (skipSlug && skipSlug(quickSlug(url, paper))) continue;
     const info = sectionFromUrl(url, paper);
     if (!info) continue;
     const title = tagText(block, "news:title");
@@ -518,8 +534,7 @@ function dayNum(d) {
   return /^\d{4}-\d{2}-\d{2}$/.test(d || "") ? +d.replace(/-/g, "") : 0;
 }
 
-function scoreSlug(title, slug) {
-  const tt = titleTokens(title), st = titleTokens(slug);
+function scoreSlug(title, slug, tt = titleTokens(title), st = titleTokens(slug)) {
   if (!tt.length || !st.length) return 0;
   const ts = new Set(tt), ss = new Set(st);
   let n = 0;
@@ -558,6 +573,39 @@ export function buildIndex(entries) {
   return { titles, slugs, inv };
 }
 
+
+// ---- precomputed index (free-plan CPU) ---------------------------------------
+// A recent-catalog entry carries its normalized title key, slug key and slug tokens, so the Worker never
+// re-normalizes the catalog on a request or a cron run. Row: [title, raw, slug, date, seg, key, skey, tokens].
+export function packEntry(e) {
+  return [e.title || "", e.raw || "", e.slug || "", e.date || "", e.seg || "",
+    e.title ? normTitle(e.title) : "", e.slug ? slugKey(e.slug) : "", e.slug ? titleTokens(e.slug) : []];
+}
+
+export function unpackEntries(rows, paper) {
+  return (rows || []).map((r) => ({ title: r[0], raw: r[1], slug: r[2], date: r[3], seg: r[4] || "", paper, k: r[5], sk: r[6], tk: r[7] || [] }));
+}
+
+// Same maps as buildIndex, from the precomputed keys.
+export function buildIndexPre(entries) {
+  const titles = new Map(), slugs = new Map(), inv = new Map();
+  for (const e of entries || []) {
+    if (e.k) {
+      if (!titles.has(e.k)) titles.set(e.k, []);
+      titles.get(e.k).push(e);
+    }
+    if (e.slug && e.sk) {
+      if (!slugs.has(e.sk)) slugs.set(e.sk, []);
+      slugs.get(e.sk).push(e);
+      for (const t of e.tk) {
+        if (!inv.has(t)) inv.set(t, []);
+        inv.get(t).push(e);
+      }
+    }
+  }
+  return { titles, slugs, inv };
+}
+
 function pickSameRaw(list, date) {
   if (!list || !list.length) return null;
   let pick = list;
@@ -587,13 +635,14 @@ export function matchHeadline(title, date, paper, index) {
   const cands = [];
   const seen = new Set();
   for (const v of titleVariants(title)) {
-    const rare = [...new Set(titleTokens(v))].sort((a, b) => (index.inv.get(a) || []).length - (index.inv.get(b) || []).length).slice(0, 12);
+    const vt = titleTokens(v);
+    const rare = [...new Set(vt)].sort((a, b) => (index.inv.get(a) || []).length - (index.inv.get(b) || []).length).slice(0, 12);
     for (const t of rare) {
       for (const rec of index.inv.get(t) || []) {
         const id = rec.url || rec.slug;
         if (seen.has(id)) continue;
         seen.add(id);
-        let sc = scoreSlug(v, rec.slug);
+        let sc = scoreSlug(v, rec.slug, vt, rec.tk || titleTokens(rec.slug));
         if (sc <= 0) continue;
         if (date && rec.date) {
           const dd = Math.abs(dayNum(date) - dayNum(rec.date));
@@ -655,9 +704,10 @@ export const CATALOG_KEY = "seccat";
 export const CATALOG_TTL_MS = 3 * 60 * 60 * 1000;
 const UA = "news-feeds-relay (personal RSS reader)";
 
-async function fetchText(url) {
+export async function fetchSitemapText(url) {
+  // Ask for the uncompressed body: inflating a gzip/br response costs several ms of the free plan's 10 ms CPU.
   const r = await fetch(url, {
-    headers: { "User-Agent": UA, "Accept": "application/xml, text/xml, application/gzip, */*" },
+    headers: { "User-Agent": UA, "Accept": "application/xml, text/xml, application/gzip, */*", "Accept-Encoding": "identity" },
   });
   if (!r.ok) throw new Error("sitemap " + r.status);
   const buf = new Uint8Array(await r.arrayBuffer());
@@ -727,8 +777,8 @@ async function loadCatalogFresh(env, now, mo) {
     // Official section RSS is fetched by the backfill script, not here: a /feed
     // refresh must stay under the Cloudflare free-plan subrequest limit (redirects
     // on those feeds can push a parallel sitemap+RSS fetch over 50).
-    if (news) jobs.push(fetchText(news).then((xml) => { entries[paper].push(...parseUrlset(xml, paper)); }).catch(() => {}));
-    if (monthUrl) jobs.push(fetchText(monthUrl).then((xml) => { entries[paper].push(...parseUrlset(xml, paper)); }).catch(() => {}));
+    if (news) jobs.push(fetchSitemapText(news).then((xml) => { entries[paper].push(...parseUrlset(xml, paper)); }).catch(() => {}));
+    if (monthUrl) jobs.push(fetchSitemapText(monthUrl).then((xml) => { entries[paper].push(...parseUrlset(xml, paper)); }).catch(() => {}));
   }
   await Promise.all(jobs);
   const catalog = { month: mo, updated: new Date(now).toISOString(), entries };
