@@ -7,7 +7,7 @@
 // A page request only concatenates stored text: no JSON.parse of a month, no upstream fetch, no catalog.
 import { parseProquest, keepItem } from "./parse.js";
 import { monthOf, prevMonth, isMonth, mergeShard, shardKey, indexKey } from "./history.js";
-import { NEWS_SITEMAPS, parseUrlset, packEntry, quickSlug, decodeXml, unpackEntries, buildIndexPre, matchLabelsWithCatalog, fetchSitemapText, etDay } from "./sections.js";
+import { NEWS_SITEMAPS, parseUrlset, packEntry, quickSlug, decodeXml, unpackEntries, buildIndexPre, matchLabelsWithCatalog, fetchSitemap, etDay, titleTokens } from "./sections.js";
 
 export const pubKey = (feedId, month) => "pub:" + feedId + ":" + month;
 export const metaKey = (feedId) => "meta:" + feedId;
@@ -97,17 +97,53 @@ export async function loadRecentIndex(kv, paper) {
 }
 
 const RECENT_DAYS = 5, RECENT_MAX = 1200;
+// rcatv:<paper> remembers the sitemap's ETag / Last-Modified and the slugs of every <loc> in the sitemap last looked at
+// (newline separated). With it a catalog run that finds the sitemap unchanged (304) or with no new <loc> stops before
+// reading the big rcat:<paper> value (300-550 KB).
+export const validatorKey = (paper) => "rcatv:" + paper;
+
+function sitemapSlugs(xml, paper) {
+  const slugs = [];
+  for (const m of String(xml || "").matchAll(/<loc>([^<]*)<\/loc>/gi)) slugs.push(quickSlug(decodeXml(m[1].trim()), paper));
+  return slugs;
+}
+
+async function saveValidators(kv, paper, got, slugs) {
+  const body = JSON.stringify({ v: 1, etag: got.etag || "", lastModified: got.lastModified || "", slugs: [...new Set(slugs)].join("\n") });
+  try { await kv.put(validatorKey(paper), body); } catch { /* next run just does the full check */ }
+}
+
 // Add the entries of the paper's public news sitemap that are not stored yet. Only those are normalized.
 export async function refreshRecentCatalog(paper, env, now = Date.now()) {
   const kv = env && env.NEWS_HISTORY, url = NEWS_SITEMAPS[paper];
   if (!kv || !url) return { skipped: true };
-  const [xml, stored] = await Promise.all([fetchSitemapText(url), getJson(kv, recentKey(paper))]);
+  let vals = null;
+  try { vals = await kv.get(validatorKey(paper), "json"); } catch { vals = null; }
+  if (!vals || typeof vals.slugs !== "string") vals = null;
+  let got;
+  try { got = await fetchSitemap(url, vals); } catch { return { error: "sitemap" }; }
+  if (got.unchanged) return { added: 0, unchanged: true };
+  const xml = got.text;
+  const slugs = sitemapSlugs(xml, paper);
+  if (vals && slugs.length) {
+    const prev = new Set(vals.slugs.split("\n"));
+    if (slugs.every((s) => prev.has(s))) {
+      // Same <loc> set as last time (only lastmod or news metadata moved): remember the new validators, nothing else.
+      if ((got.etag || "") !== (vals.etag || "") || (got.lastModified || "") !== (vals.lastModified || "")) await saveValidators(kv, paper, got, slugs);
+      return { added: 0 };
+    }
+  }
+  const storedText = await getText(kv, recentKey(paper));
+  let stored = null;
+  try { stored = storedText ? JSON.parse(storedText) : null; } catch { stored = null; }
   const rows = stored && Array.isArray(stored.entries) ? stored.entries : [];
   const have = new Set([...(stored && Array.isArray(stored.seen) ? stored.seen : []), ...rows.map((r) => r[2])]);
   // Cheap check first: the slugs of every <loc>. If all were looked at before, nothing is new and the sitemap is not parsed.
-  const slugs = [];
-  for (const m of String(xml || "").matchAll(/<loc>([^<]*)<\/loc>/gi)) slugs.push(quickSlug(decodeXml(m[1].trim()), paper));
-  if (stored && slugs.length && slugs.every((s) => have.has(s))) return { added: 0 };
+  if (stored && slugs.length && slugs.every((s) => have.has(s))) {
+    if (!Array.isArray(stored.seen)) await kv.put(recentKey(paper), JSON.stringify({ v: 1, updated: stored.updated || new Date(now).toISOString(), entries: rows, seen: [...new Set([...slugs, ...have])].slice(0, 4000) }));
+    if (slugs.length) await saveValidators(kv, paper, got, slugs);
+    return { added: 0 };
+  }
   const fresh = [];
   for (const e of parseUrlset(xml, paper, (slug) => have.has(slug))) {
     if (!e.slug || have.has(e.slug)) continue;
@@ -118,12 +154,15 @@ export async function refreshRecentCatalog(paper, env, now = Date.now()) {
   // "seen" remembers every slug looked at (also ones that gave no catalog entry), so later runs can stop early.
   if (!fresh.length) {
     if (!stored || !Array.isArray(stored.seen)) await kv.put(recentKey(paper), JSON.stringify({ v: 1, updated: (stored && stored.updated) || new Date(now).toISOString(), entries: rows, seen: seenAll }));
+    if (slugs.length) await saveValidators(kv, paper, got, slugs);
     return { added: 0 };
   }
   const cutoff = etDay(now - RECENT_DAYS * 86400000);
   const entries = [...fresh, ...rows].filter((r) => !r[3] || r[3] >= cutoff).slice(0, RECENT_MAX);
   // "seen" remembers every slug looked at (also ones that gave no catalog entry), so later runs can stop early.
   await kv.put(recentKey(paper), JSON.stringify({ v: 1, updated: new Date(now).toISOString(), entries, seen: seenAll }));
+  try { if (await getText(kv, rlookKey(paper)) != null) await kv.put(rlookKey(paper), rlookText(entries)); } catch { /* search rebuilds it */ }
+  if (slugs.length) await saveValidators(kv, paper, got, slugs);
   return { added: fresh.length };
 }
 
@@ -232,6 +271,7 @@ export async function ingestFeed(feed, env, now = Date.now()) {
           : ENC.encode('{"updated":"' + iso + '","items":[' + newJson + "]}");
         const pubNext = spliceFront(pub, "[", newPub, false);
         await kv.put(shardKey(feed.id, month), histNext); writes++;
+        await appendSid(kv, feed.id, month, stored);
         try { await kv.put(pubKey(feed.id, month), pubNext); writes++; } catch { pubFailed = true; }
         if (added && !months.includes(month)) {
           const all = [...new Set([month, ...months])].sort().reverse();
@@ -330,4 +370,124 @@ export async function sectionsForHits(kv, items) {
     for (const x of t.matchAll(re)) if (wanted.has(x[3])) out.set(x[3], { section: x[1], ...(x[2] ? { sub: x[2] } : {}) });
   })));
   return out;
+}
+
+// ---- compact section lookups for /search --------------------------------------
+// Search hits carry no section. Looking them up used to regex-scan the stored months (hist:<feed>:<month>, up to
+// ~1.2 MB each) and, for the misses, parse both recent catalogs (rcat:<paper>, 300-550 KB). Instead two compact
+// text lookups are kept:
+//   sid:<feed>:<YYYY-MM>  "<built ms>\n<id>\t<section>\t<sub>\n"...  sections stored for that month's headlines.
+//                         Rebuilt from the month when missing or older than SID_MAX_AGE_MS (picks up box backfills).
+//   rlook:<paper>         "<rlook version>\n<title key>\t<slug key>\t<raw>\t<seg>\t<date>\n"...  the recent catalog
+//                         without titles and tokens. Rewritten by the catalog cron whenever rcat:<paper> changes.
+export const sidKey = (feedId, month) => "sid:" + feedId + ":" + month;
+export const rlookKey = (paper) => "rlook:" + paper;
+export const RLOOK_V = "rlook1";
+export const SID_MAX_AGE_MS = 6 * 3600000;
+const feedIdOf = (paper) => (paper === "WSJ" ? "wsj-proquest" : "nyt-proquest");
+const SECTION_RE = /"section":"([^"]*)"(?:,"sub":"([^"]*)")?,"link":"[^"]*","id":"(\d+)"/g;
+
+function sidTextFromShard(histText, now) {
+  let out = String(now);
+  const seen = new Set();
+  for (const x of String(histText || "").matchAll(SECTION_RE)) {
+    if (seen.has(x[3])) continue;
+    seen.add(x[3]);
+    out += "\n" + x[3] + "\t" + x[1] + "\t" + (x[2] || "");
+  }
+  return out;
+}
+
+function addSidLines(text, wanted, out) {
+  if (!text) return;
+  let start = text.indexOf("\n") + 1;
+  while (start > 0 && start < text.length) {
+    let end = text.indexOf("\n", start);
+    if (end < 0) end = text.length;
+    const t1 = text.indexOf("\t", start);
+    if (t1 > start && t1 < end) {
+      const id = text.slice(start, t1);
+      if (wanted.has(id) && !out.has(id)) {
+        const t2 = text.indexOf("\t", t1 + 1);
+        const section = t2 > 0 && t2 < end ? text.slice(t1 + 1, t2) : text.slice(t1 + 1, end);
+        const sub = t2 > 0 && t2 < end ? text.slice(t2 + 1, end) : "";
+        if (section) out.set(id, { section, ...(sub ? { sub } : {}) });
+      }
+    }
+    start = end + 1;
+  }
+}
+
+// Sections stored for these search hits, from the compact per-month lookups (built on first use).
+export async function storedSectionsForHits(kv, items, now = Date.now()) {
+  const out = new Map();
+  if (!kv || !items || !items.length) return out;
+  const wanted = new Set(items.filter((i) => i && i.id && !i.section).map((i) => String(i.id)));
+  if (!wanted.size) return out;
+  const months = [...new Set(items.map((i) => String(i.date || "").slice(0, 7)).filter(isMonth))].slice(0, 4);
+  const feedIds = [...new Set(items.map((i) => i.paper))].map(feedIdOf);
+  await Promise.all(feedIds.flatMap((fid) => months.map(async (m) => {
+    let t = await getText(kv, sidKey(fid, m));
+    const built = t ? Number(t.slice(0, t.indexOf("\n") < 0 ? t.length : t.indexOf("\n"))) : NaN;
+    if (t == null || !Number.isFinite(built) || now - built > SID_MAX_AGE_MS) {
+      const h = await getText(kv, shardKey(fid, m));
+      if (h == null) { if (t == null) return; }
+      else {
+        t = sidTextFromShard(h, now);
+        try { await kv.put(sidKey(fid, m), t); } catch { /* used anyway */ }
+      }
+    }
+    addSidLines(t, wanted, out);
+  })));
+  return out;
+}
+
+export function rlookText(rows) {
+  let out = RLOOK_V;
+  for (const r of rows || []) out += "\n" + [r[5] || "", r[6] || "", r[1] || "", r[4] || "", r[3] || ""].join("\t");
+  return out;
+}
+
+function indexFromRlook(text, paper) {
+  const entries = [];
+  let start = text.indexOf("\n") + 1;
+  while (start > 0 && start < text.length) {
+    let end = text.indexOf("\n", start);
+    if (end < 0) end = text.length;
+    const f = text.slice(start, end).split("\t");
+    const sk = f[1] || "";
+    entries.push({ k: f[0] || "", sk, raw: f[2] || "", seg: f[3] || "", date: f[4] || "", slug: sk, tk: sk ? titleTokens(sk) : [], paper });
+    start = end + 1;
+  }
+  return buildIndexPre(entries);
+}
+
+// Recent-catalog indexes for search fallback labeling, from the compact lookups.
+export async function loadSearchCatalogs(kv, papers = ["NYT", "WSJ"]) {
+  const idx = {};
+  if (!kv) return idx;
+  await Promise.all(papers.map(async (paper) => {
+    try {
+      let t = await getText(kv, rlookKey(paper));
+      if (t == null || !t.startsWith(RLOOK_V)) {
+        const stored = await getJson(kv, recentKey(paper));
+        if (!stored || !Array.isArray(stored.entries) || !stored.entries.length) return;
+        t = rlookText(stored.entries);
+        try { await kv.put(rlookKey(paper), t); } catch { /* used anyway */ }
+      }
+      idx[paper] = indexFromRlook(t, paper);
+    } catch { /* none */ }
+  }));
+  return idx;
+}
+
+// Keep an existing compact lookup current when new labeled items are stored (no-op if it was never built).
+async function appendSid(kv, feedId, month, items) {
+  const lines = items.filter((i) => i && i.id && i.section).map((i) => i.id + "\t" + i.section + "\t" + (i.sub || ""));
+  if (!lines.length) return;
+  try {
+    const t = await getText(kv, sidKey(feedId, month));
+    if (t == null) return;
+    await kv.put(sidKey(feedId, month), t + "\n" + lines.join("\n"));
+  } catch { /* rebuilt when stale */ }
 }

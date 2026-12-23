@@ -9,9 +9,9 @@ import { FEEDS } from "./feeds.js";
 import { parseProquest, keepItem } from "./parse.js";
 import { storeBatch, readShard, readIndex, purgeShard, monthOf, prevMonth, isMonth, changed } from "./history.js";
 import { bearerToken, timingSafeEqual, rateLimited, normalizeId, normalizeText, putArticleText, runSearch, loadHeadlines, MIN_QUERY, MAX_QUERY, MAX_TEXT, _rate } from "./search.js";
-import { liveSearch, _live, ezproxyConnectTicket, originAllowed, libraryLink as libraryGoFallback } from "./proquest.js";
+import { liveSearch, storeHits, _live, ezproxyConnectTicket, originAllowed, libraryLink as libraryGoFallback } from "./proquest.js";
 import { loadCatalog, applyCatalog } from "./sections.js";
-import { publicItems, ingestFeed, refreshRecentCatalog, feedResponse, monthResponse, loadRecentIndex, sectionsForHits } from "./ingest.js";
+import { publicItems, ingestFeed, refreshRecentCatalog, feedResponse, monthResponse, storedSectionsForHits, loadSearchCatalogs } from "./ingest.js";
 import { matchLabelsWithCatalog } from "./sections.js";
 
 const TTL = 300; // seconds
@@ -53,29 +53,25 @@ function clientKey(request) {
 
 
 // Search hits that came back without a section: use the section stored for that headline, else the recent catalog.
-// (No whole-month parse and no catalog build: both blew the free-plan CPU limit.)
+// Both come from compact lookups (sid:<feed>:<month>, rlook:<paper>), never from parsing months or catalogs.
 async function enrichSearchSections(env, items) {
   if (!items || !items.length) return items || [];
   const kv = env.NEWS_HISTORY;
   // Only hits from this month or last month are looked up in storage: older months are hundreds of KB each and
   // scanning them blew the free-plan CPU limit. Older hits keep whatever section the search itself returned.
   const recent = new Set([monthOf(Date.now()), prevMonth(monthOf(Date.now()))]);
+  const isRecent = (it) => recent.has(String(it.date || "").slice(0, 7));
   const stored = new Map();
   try {
-    for (const [id, v] of await sectionsForHits(kv, items.filter((it) => it && recent.has(String(it.date || "").slice(0, 7))))) stored.set(id, v);
+    for (const [id, v] of await storedSectionsForHits(kv, items.filter((it) => it && isRecent(it)))) stored.set(id, v);
   } catch { /* headlines unavailable */ }
-  const needs = items.some((it) => it && !it.section && recent.has(String(it.date || "").slice(0, 7)) && !stored.get(String(it.id)));
-  const idx = {};
-  if (needs && kv) {
-    for (const paper of ["NYT", "WSJ"]) {
-      try { const ix = await loadRecentIndex(kv, paper); if (ix) idx[paper] = ix; } catch { /* none */ }
-    }
-  }
+  const missing = items.filter((it) => it && !it.section && isRecent(it) && !stored.get(String(it.id)));
+  const idx = missing.length && kv ? await loadSearchCatalogs(kv, [...new Set(missing.map((it) => (it.paper === "WSJ" ? "WSJ" : "NYT")))]) : {};
   return items.map((it) => {
     if (!it || it.section) return it;
     const hit = it.id && stored.get(String(it.id));
     if (hit) return { ...it, ...hit };
-    if (!recent.has(String(it.date || "").slice(0, 7))) return it;
+    if (!isRecent(it)) return it;
     const l = matchLabelsWithCatalog(it, idx);
     return l.section ? { ...it, section: l.section, ...(l.sub ? { sub: l.sub } : {}) } : it;
   });
@@ -94,7 +90,12 @@ async function handleSearch(request, url, env, h) {
   try { live = await liveSearch(env, q); }
   catch { live = { ok: false, items: [], notice: "Full-text search is unavailable; showing headlines." }; }
   if (live && live.ok) {
-    const items = await enrichSearchSections(env, live.items);
+    // Cached results are stored already enriched, so a repeat search only reads and returns them.
+    let items = live.items;
+    if (!(live.cached && live.enriched)) {
+      items = await enrichSearchSections(env, items);
+      if (env.NEWS_HISTORY) { try { await storeHits(env.NEWS_HISTORY, q, items, Date.now(), true); } catch { /* served anyway */ } }
+    }
     return json({ ok: true, q, items, source: "proquest",
       ...(live.cached ? { cached: true } : {}), ...(live.notice ? { notice: live.notice } : {}) }, 200, h, 0);
   }

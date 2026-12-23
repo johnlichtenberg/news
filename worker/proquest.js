@@ -225,7 +225,13 @@ export function snippetFrom(html, max = 200) {
 export function parseResults(html, sitePaper) {
   const items = [];
   const seen = new Set();
-  const blocks = String(html || "").split(/<li class="resultItem[^"]*"/i).slice(1);
+  let page = String(html || "");
+  // Only the results list matters; the rest of the page (scripts, menus, facets) is dropped before parsing.
+  const listAt = page.search(/<ul\b[^>]*class="[^"]*\bresultItems\b/i);
+  if (listAt >= 0) {
+    page = page.slice(listAt); // items may contain nested <ul>, so keep everything after the list start
+  }
+  const blocks = page.split(/<li class="resultItem[^"]*"/i).slice(1);
   for (const raw of blocks) {
     const block = raw.split(/<\/li>/i)[0] || raw;
     const ids = [...block.matchAll(/docview\/(\d{3,15})/gi)].map((x) => x[1]);
@@ -264,7 +270,8 @@ export function mergeLiveHits(groups) {
 
 // --- HTTP -------------------------------------------------------------------
 async function pqFetch(url, jar, { method = "GET", body, headers } = {}) {
-  const h = { "User-Agent": UA, ...(headers || {}) };
+  // Uncompressed bodies: inflating gzip/br costs CPU on the free plan.
+  const h = { "User-Agent": UA, "Accept-Encoding": "identity", ...(headers || {}) };
   const cookie = cookieHeader(jar, url);
   if (cookie) h.Cookie = cookie;
   if (body && !h["Content-Type"]) h["Content-Type"] = "application/x-www-form-urlencoded; charset=UTF-8";
@@ -361,9 +368,9 @@ export async function cachedHits(kv, q) {
   try { return await kv.get(cacheKey(q), "json"); } catch { return null; }
 }
 
-export async function storeHits(kv, q, items, now = Date.now()) {
+export async function storeHits(kv, q, items, now = Date.now(), enriched = false) {
   if (!kv) return;
-  await kv.put(cacheKey(q), JSON.stringify({ q, at: now, items }), { expirationTtl: CACHE_TTL_S });
+  await kv.put(cacheKey(q), JSON.stringify({ q, at: now, items, ...(enriched ? { enriched: true } : {}) }), { expirationTtl: CACHE_TTL_S });
 }
 
 export async function takeQuota(kv, n, now = Date.now()) {
@@ -396,7 +403,7 @@ export async function liveSearch(env, query, now = Date.now()) {
   const kv = env && env.NEWS_HISTORY;
   const cached = await cachedHits(kv, query);
   if (cached && Array.isArray(cached.items)) {
-    return { ok: true, items: cached.items, source: "proquest", cached: true };
+    return { ok: true, items: cached.items, source: "proquest", cached: true, enriched: !!cached.enriched };
   }
   const user = env && env.LIB_USER, pin = env && env.LIB_PIN;
   if (!user || !pin) return { ok: false, error: "not configured", items: [] };
@@ -408,9 +415,9 @@ export async function liveSearch(env, query, now = Date.now()) {
     const wait = SPACING_MS - (now - lastLive.at);
     if (wait > 0) await _live.sleep(wait);
     const again = await cachedHits(kv, query);
-    if (again && Array.isArray(again.items)) {
-      return { ok: true, items: again.items, source: "proquest", cached: true };
-    }
+  if (again && Array.isArray(again.items)) {
+    return { ok: true, items: again.items, source: "proquest", cached: true, enriched: !!again.enriched };
+  }
   }
 
   const budget = await takeQuota(kv, 1, now); // reserve; we'll add remaining after
@@ -469,7 +476,6 @@ export async function liveSearch(env, query, now = Date.now()) {
       : "Full-text search is unavailable; showing headlines.";
     return { ok: false, error: "search failed", challenge, items: [], notice };
   }
-  await storeHits(kv, query, items, Date.now());
   const notice = failed ? "Some full-text sources could not be searched." : undefined;
   return { ok: true, items, source: "proquest", cached: false, ...(notice ? { notice } : {}) };
 }

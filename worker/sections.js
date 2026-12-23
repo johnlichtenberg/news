@@ -705,20 +705,31 @@ export const CATALOG_TTL_MS = 3 * 60 * 60 * 1000;
 const UA = "news-feeds-relay (personal RSS reader)";
 
 export async function fetchSitemapText(url) {
+  const got = await fetchSitemap(url);
+  if (got.unchanged) throw new Error("sitemap 304");
+  return got.text;
+}
+
+// Same fetch, but with the validators of the previous fetch: a 304 means the sitemap is byte-identical to last time.
+// Returns { unchanged: true } or { unchanged: false, text, etag, lastModified }.
+export async function fetchSitemap(url, validators = null) {
   // Ask for the uncompressed body: inflating a gzip/br response costs several ms of the free plan's 10 ms CPU.
-  const r = await fetch(url, {
-    headers: { "User-Agent": UA, "Accept": "application/xml, text/xml, application/gzip, */*", "Accept-Encoding": "identity" },
-  });
+  const headers = { "User-Agent": UA, "Accept": "application/xml, text/xml, application/gzip, */*", "Accept-Encoding": "identity" };
+  if (validators && validators.etag) headers["If-None-Match"] = validators.etag;
+  else if (validators && validators.lastModified) headers["If-Modified-Since"] = validators.lastModified;
+  const r = await fetch(url, { headers });
+  if (r.status === 304 && validators) return { unchanged: true };
   if (!r.ok) throw new Error("sitemap " + r.status);
+  const meta = { unchanged: false, etag: r.headers.get("etag") || "", lastModified: r.headers.get("last-modified") || "" };
   const buf = new Uint8Array(await r.arrayBuffer());
   // Some NYT ".gz" sitemaps are served as plain XML.
   if (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b) {
     if (typeof DecompressionStream === "function") {
       const stream = new Blob([buf]).stream().pipeThrough(new DecompressionStream("gzip"));
-      return await new Response(stream).text();
+      return { ...meta, text: await new Response(stream).text() };
     }
   }
-  return new TextDecoder("utf-8").decode(buf);
+  return { ...meta, text: new TextDecoder("utf-8").decode(buf) };
 }
 
 // Build a matcher index from already-parsed catalog entries (tests / backfill).

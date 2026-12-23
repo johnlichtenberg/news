@@ -870,8 +870,9 @@ _test.rate.reset();
   const SM = (n) => '<urlset xmlns:news="x">' + Array.from({ length: n }, (_, i) => '<url><loc>https://www.nytimes.com/' + D2 + '/world/europe/story-number-' + i + '-here.html</loc><news:title>Story number ' + i + ' here</news:title></url>').join("") + '</urlset>';
   upstream = () => new Response(SM(3), { status: 200 });
   const before = puts;
-  eq((await ING.refreshRecentCatalog("NYT", e, Date.now())).added, 3); eq(puts - before, 1);
-  eq((await ING.refreshRecentCatalog("NYT", e, Date.now())).added, 0); eq(puts - before, 1, "no new entries: no write");
+  eq((await ING.refreshRecentCatalog("NYT", e, Date.now())).added, 3); eq(puts - before, 2, "catalog + sitemap validators");
+  ok(store.has("rcatv:NYT"), "sitemap <loc> slugs remembered");
+  eq((await ING.refreshRecentCatalog("NYT", e, Date.now())).added, 0); eq(puts - before, 2, "no new entries: no write");
   upstream = () => new Response(SM(5), { status: 200 });
   eq((await ING.refreshRecentCatalog("NYT", e, Date.now())).added, 2);
   eq(JSON.parse(store.get("rcat:NYT")).entries.length, 5);
@@ -883,6 +884,68 @@ _test.rate.reset();
   eq(hits.size, 0, "unlabeled stored item -> no stored section");
   globalThis.fetch = was;
   globalThis.fetch = async (url, init) => { calls.push(String(url)); return upstream(String(url), init); };
+}
+
+// --- CPU optimizations: catalog validators + compact /search lookups ---
+{
+  const mk = () => { const store = new Map(); const puts = []; const kv = {
+    async get(k, t) { const v = store.get(k); if (v == null) return null; return t === "json" || (t && t.type === "json") ? JSON.parse(v) : v; },
+    async put(k, v) { puts.push(k); store.set(k, typeof v === "string" ? v : new TextDecoder().decode(v)); } }; return { store, puts, kv }; };
+  const D = new Date().toLocaleDateString("en-CA", { timeZone: "America/New_York" }).replace(/-/g, "/");
+  const SM = (n, tag) => '<urlset xmlns:news="x"><!--' + tag + '-->' + Array.from({ length: n }, (_, i) => '<url><loc>https://www.nytimes.com/' + D + '/world/europe/cpu-story-' + i + '-here.html</loc><news:title>Cpu story ' + i + ' here</news:title></url>').join("") + '</urlset>';
+  const was = globalThis.fetch;
+  const { store, puts, kv } = mk();
+  const e = { ALLOWED_ORIGIN: ORIGIN, NEWS_HISTORY: kv };
+  let etag = 'W/"a"', body = SM(3, "1"), cond = [];
+  globalThis.fetch = async (url, init) => {
+    const inm = init && init.headers && init.headers["If-None-Match"];
+    cond.push(inm || "");
+    if (inm && inm === etag) return new Response(null, { status: 304 });
+    return new Response(body, { status: 200, headers: { etag } });
+  };
+  eq((await ING.refreshRecentCatalog("NYT", e, Date.now())).added, 3);
+  eq(JSON.parse(store.get("rcatv:NYT")).etag, 'W/"a"', "validator stored");
+  let reads = 0; const origGet = kv.get; kv.get = async (k, t) => { if (k === "rcat:NYT") reads++; return origGet(k, t); };
+  let before = puts.length;
+  let res = await ING.refreshRecentCatalog("NYT", e, Date.now());
+  eq(res.unchanged, true, "304 -> unchanged"); eq(cond.at(-1), 'W/"a"', "conditional GET sent");
+  eq(reads, 0, "304 run does not read rcat"); eq(puts.length, before, "304 run writes nothing");
+  // sitemap changed but same <loc> set: no rcat read, only the validators are rewritten
+  etag = 'W/"b"'; body = SM(3, "2");
+  res = await ING.refreshRecentCatalog("NYT", e, Date.now());
+  eq(res.added, 0); eq(reads, 0, "same <loc> set: rcat not read");
+  eq(puts.slice(before), ["rcatv:NYT"], "same <loc> set: only validators written");
+  // new <loc>: catalog updated, rlook rewritten only if it exists
+  store.set("rlook:NYT", "stale");
+  etag = 'W/"c"'; body = SM(4, "3"); before = puts.length;
+  res = await ING.refreshRecentCatalog("NYT", e, Date.now());
+  eq(res.added, 1); eq(JSON.parse(store.get("rcat:NYT")).entries.length, 4);
+  ok(store.get("rlook:NYT").startsWith(ING.RLOOK_V) && store.get("rlook:NYT").includes("cpu story 3 here"), "rlook follows rcat");
+  ok(!store.get("rlook:NYT").includes("nytimes.com"), "rlook has no publisher URLs");
+
+  // compact lookups give the same sections as scanning the months / catalogs
+  const { store: s2, kv: kv2 } = mk();
+  const M = monthOf(Date.now());
+  s2.set("hist:nyt-proquest:" + M, JSON.stringify({ updated: "x", items: [
+    { paper: "NYT", title: "A", date: M + "-02", section: "World", sub: "Europe", link: "l", id: "555001" },
+    { paper: "NYT", title: "B", date: M + "-02", link: "l", id: "555002" },
+    { paper: "NYT", title: "C", date: M + "-01", section: "Opinion", link: "l", id: "555003" }] }));
+  const q = [{ id: "555001", paper: "NYT", date: M + "-02" }, { id: "555002", paper: "NYT", date: M + "-02" }, { id: "555003", paper: "NYT", date: M + "-01" }];
+  const full = await ING.sectionsForHits(kv2, q);
+  const compact = await ING.storedSectionsForHits(kv2, q);
+  eq([...compact.entries()].sort(), [...full.entries()].sort(), "compact stored-section lookup equals month scan");
+  eq(compact.get("555001"), { section: "World", sub: "Europe" });
+  ok(s2.has("sid:nyt-proquest:" + M), "sid built on first use");
+  // rlook index equals the full catalog index for matching
+  const rows = JSON.parse(store.get("rcat:NYT")).entries;
+  s2.set("rcat:NYT", store.get("rcat:NYT"));
+  const lite = (await ING.loadSearchCatalogs(kv2, ["NYT"])).NYT;
+  const fullIx = await ING.loadRecentIndex(kv2, "NYT");
+  for (const r of rows) {
+    const a = matchHeadline(r[0], r[3], "NYT", lite), b = matchHeadline(r[0], r[3], "NYT", fullIx);
+    eq(a && [a.section, a.sub], b && [b.section, b.sub], "rlook match equals catalog match for " + r[0]);
+  }
+  globalThis.fetch = was;
 }
 
 console.log(`worker tests: ${n} passed`);
