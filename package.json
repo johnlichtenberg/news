@@ -2,5 +2,5 @@
   "name": "news",
   "private": true,
   "type": "module",
-  "scripts": { "test": "node worker/worker.test.mjs && node test/lib.test.mjs" }
+  "scripts": { "test": "node worker/worker.test.mjs && node worker/techmeme.test.mjs && node test/lib.test.mjs && node test/techmeme.test.mjs" }
 }

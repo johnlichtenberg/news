@@ -13,6 +13,7 @@ import { liveSearch, storeHits, _live, ezproxyConnectTicket, originAllowed, libr
 import { loadCatalog, applyCatalog } from "./sections.js";
 import { publicItems, ingestFeed, refreshRecentCatalog, feedResponse, monthResponse, storedSectionsForHits, loadSearchCatalogs } from "./ingest.js";
 import { matchLabelsWithCatalog } from "./sections.js";
+import { techmemeResponse, resolveArticle } from "./techmeme.js";
 
 const TTL = 300; // seconds
 const BY_ID = new Map(FEEDS.map((f) => [f.id, f]));
@@ -119,6 +120,30 @@ function noStoreRedirect(to, headers = {}) {
   });
 }
 
+// Top-level navigation from the Techmeme tab: 302 to the Arlington library copy of a covered paywalled article,
+// or to the original URL when it is not covered or not indexed yet. ?format=json returns the decision instead.
+async function handleResolve(request, url, env, h) {
+  const allowed = env.ALLOWED_ORIGIN || "https://johnlichtenberg.github.io";
+  if (!originAllowed(request, allowed)) return json({ error: "forbidden" }, 403, h, 0);
+  const asJson = url.searchParams.get("format") === "json";
+  const rl = rateLimited("resolve:" + clientKey(request));
+  let r;
+  if (rl.limited) {
+    const to = (() => { try { const u = new URL(url.searchParams.get("url") || ""); return /^https?:$/.test(u.protocol) ? u.href : ""; } catch { return ""; } })();
+    r = { to, resolved: false, reason: "rate limited" };
+  } else {
+    try { r = await resolveArticle(env, url.searchParams, Date.now()); }
+    catch { r = { to: "", resolved: false, reason: "failed" }; }
+    if (!r.to) {
+      const raw = url.searchParams.get("url") || "";
+      try { const u = new URL(raw); if ((u.protocol === "https:" || u.protocol === "http:") && !u.username && !u.password) r.to = u.href; } catch { /* invalid */ }
+    }
+  }
+  if (!r.to) return json({ error: "invalid url" }, 400, h, 0);
+  if (asJson) return json({ ok: true, ...r }, 200, h, 0);
+  return noStoreRedirect(r.to);
+}
+
 async function handleGo(request, url, env, h) {
   const allowed = env.ALLOWED_ORIGIN || "https://johnlichtenberg.github.io";
   if (!originAllowed(request, allowed)) return json({ error: "forbidden" }, 403, h, 0);
@@ -210,11 +235,17 @@ export default {
     // Server-to-server ingest: bearer token, no browser Origin required. Never from the public page.
     if (url.pathname === "/text" && request.method === "POST") return handlePostText(request, env, h);
     // Top-level navigation from the News page. Origin/Referer are checked when present (Focus often sends none).
+    if (url.pathname === "/resolve" && request.method === "GET") return handleResolve(request, url, env, h);
     if (url.pathname === "/go" && request.method === "GET") return handleGo(request, url, env, h);
     if (request.method !== "GET") return json({ error: "method not allowed" }, 405, h);
     if (!ok) return json({ error: "forbidden" }, 403, h);
 
     if (url.pathname === "/search") return handleSearch(request, url, env, h);
+    if (url.pathname === "/techmeme") {
+      // Stored Techmeme clusters; refreshed lazily when older than 15 minutes (no extra cron trigger).
+      const res = await techmemeResponse(env, ctx, Date.now());
+      return rawJson(res.body, res.status, h, res.status === 200 ? 120 : 0);
+    }
     if (url.pathname === "/text") return json({ error: "method not allowed" }, 405, h);
     if (url.pathname === "/feeds") {
       return json({ feeds: FEEDS.map(({ id, paper }) => ({ id, paper })) }, 200, h, 3600);

@@ -73,3 +73,37 @@ main, .foot { max-width: var(--maxw); margin: 0 auto; padding: 0 max(12px, env(s
   .story h2 { font-size: 21px; }
   }
 @media (prefers-reduced-motion: reduce) { .refresh.spin { animation: none; } }
+
+/* Techmeme tab */
+.tmsection { font: 700 13px/1.2 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; text-transform: uppercase;
+  letter-spacing: .08em; color: var(--muted); margin: 22px 0 2px; }
+.tmcluster { padding: 14px 0 12px; }
+.tmsource { font-weight: 700; color: var(--fg); }
+.tmlead .tmsource { font-size: 13px; }
+.tmauthor { font-style: italic; }
+.tmheadline { margin: 2px 0 0; font: 650 19px/1.3 Georgia, "Times New Roman", serif; }
+.tmheadline a, .tmsubhead a { color: var(--link); text-decoration: none; }
+.tmheadline a:visited, .tmsubhead a:visited, .tmrelated a:visited { color: var(--visited); }
+.tmheadline a:hover, .tmsubhead a:hover, .tmrelated a:hover { text-decoration: underline; }
+.tmsummary { margin-top: 5px; }
+.tmmoreitem { margin: 10px 0 0 14px; padding-left: 10px; border-left: 2px solid var(--line); }
+.tmsubhead { margin: 1px 0 0; font: 600 16px/1.3 Georgia, "Times New Roman", serif; }
+.tmrelated, .tmdiscgroup { margin-top: 5px; font-size: 13.5px; line-height: 1.5; color: var(--muted); }
+.tmrelated a, .tmdisclink { color: var(--accent); text-decoration: none; }
+.tmlabel { font-weight: 700; margin-right: 5px; color: var(--fg); }
+.tmmore { color: var(--muted); }
+.libbadge { display: inline-block; margin-left: 5px; padding: 0 6px; border: 1px solid var(--line); border-radius: 999px;
+  font-size: 10.5px; font-weight: 600; letter-spacing: .02em; color: var(--muted); vertical-align: 1px; line-height: 1.6; }
+.tmdisc { margin-top: 5px; font-size: 13.5px; color: var(--muted); }
+.tmdisc summary { cursor: pointer; }
+.tmdiscgroup { margin-left: 12px; }
+.tmfoot { margin-top: 6px; font-size: 12px; }
+.tmpermalink { color: var(--muted); text-decoration: none; }
+.tmpermalink:hover { text-decoration: underline; }
+@media (max-width: 400px) {
+  .tmheadline { font-size: 17.5px; }
+  .tmmoreitem { margin-left: 6px; }
+}
+@media (min-width: 1100px) {
+  .tmheadline { font-size: 21px; }
+}

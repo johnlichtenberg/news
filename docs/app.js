@@ -1,4 +1,5 @@
 import { combineFeeds, filterItems, filterByQuery, mergeSearchHits, dayLabel, clockET, feedLists, nextOlderMonth, monthLabel, sectionsFor, subsectionsFor, isKnownSection, resolveSection, canonicalSection, resolveSub } from "./lib.js";
+import { tmHref, tmPermalink, tmClusters, tmFilter, tmDiscussionSummary } from "./techmeme.js";
 
 const RELAY = "https://news-feeds-relay.johnlichtenberg.workers.dev";
 const LIB_PREFIX = "https://library.access.arlingtonva.us/login?url=https://www.proquest.com/docview/";
@@ -62,7 +63,7 @@ async function loadAllOlder() {
 function readHash() {
   const h = new URLSearchParams(location.hash.slice(1));
   const p = h.get("paper"), s = h.get("section"), sub = h.get("sub");
-  state.paper = p === "NYT" || p === "WSJ" ? p : "All";
+  state.paper = p === "NYT" || p === "WSJ" || p === "Techmeme" ? p : "All";
   state.section = s && isKnownSection(s) ? (canonicalSection(s, state.paper) || "All") : "All";
   state.sub = resolveSub(state.section, sub, state.paper);
 }
@@ -165,8 +166,144 @@ function renderSubTabs() {
   }
 }
 
+// ---- Techmeme tab -------------------------------------------------------------
+async function loadTechmeme(fresh = false) {
+  if (state.tmLoading) return;
+  if (!fresh && state.tm && Date.now() - state.tmLoadedAt < 5 * 60 * 1000) return;
+  state.tmLoading = true; state.tmError = ""; render();
+  try {
+    const j = await getJSON("/techmeme", fresh);
+    state.tm = { clusters: tmClusters(j), updated: typeof j.updated === "string" ? j.updated : "", stale: !!j.stale };
+    state.tmLoadedAt = Date.now();
+  } catch (e) {
+    state.tmError = e.message;
+  } finally {
+    state.tmLoading = false; render();
+  }
+}
+
+function tmLink(link, cls, text, clusterDate) {
+  const a = el("a", cls, text);
+  const href = tmHref(link, RELAY, clusterDate);
+  a.href = href || "#";
+  a.target = "_blank"; a.rel = "noopener noreferrer";
+  a.referrerPolicy = "no-referrer";
+  if (link.lib) {
+    a.classList.add("lib");
+    a.title = "Opens the Arlington library copy when it is available, otherwise the publisher page";
+  }
+  return a;
+}
+
+function tmLibBadge(link) {
+  if (!link.lib) return null;
+  const b = el("span", "libbadge", "Library");
+  b.title = "Available through the Arlington library";
+  return b;
+}
+
+function tmDiscussion(it) {
+  const groups = tmDiscussionSummary(it.discussion);
+  if (!groups.length) return null;
+  const d = el("details", "tmdisc");
+  const total = groups.reduce((n, g) => n + g.count, 0);
+  d.append(el("summary", null, "Discussion (" + total + "): " + groups.map((g) => g.label + " " + g.count).join(" \u00b7 ")));
+  for (const g of groups) {
+    const row = el("div", "tmdiscgroup");
+    row.append(el("span", "tmlabel", g.label + ":"));
+    g.links.forEach((l, i) => {
+      if (i) row.append(document.createTextNode(" \u00b7 "));
+      row.append(tmLink(l, "tmdisclink", l.source || l.title || "post"));
+    });
+    if (g.count > g.links.length) row.append(el("span", "tmmore", " +" + (g.count - g.links.length) + " more"));
+    d.append(row);
+  }
+  return d;
+}
+
+function tmRelated(it, clusterDate) {
+  const rel = (Array.isArray(it.related) ? it.related : []).filter((r) => r && r.url);
+  if (!rel.length) return null;
+  const d = el("div", "tmrelated");
+  d.append(el("span", "tmlabel", "More:"));
+  rel.forEach((r, i) => {
+    const span = el("span", "tmrel");
+    if (i) d.append(document.createTextNode(" \u00b7 "));
+    span.append(tmLink(r, null, r.source || r.title, clusterDate));
+    const b = tmLibBadge(r);
+    if (b) span.append(b);
+    span.title = r.title || "";
+    d.append(span);
+  });
+  const n = Number(it.relatedCount) || rel.length;
+  if (n > rel.length) d.append(el("span", "tmmore", " +" + (n - rel.length) + " more"));
+  return d;
+}
+
+function tmItem(it, lead, clusterDate) {
+  const box = el("div", lead ? "tmlead" : "tmmoreitem");
+  const meta = el("div", "meta");
+  meta.append(el("span", "tmsource", it.source || ""));
+  if (it.author && lead) meta.append(el("span", "tmauthor", it.author));
+  const b = tmLibBadge(it);
+  if (b) meta.append(b);
+  const h = el(lead ? "h2" : "h3", lead ? "tmheadline" : "tmsubhead");
+  h.append(tmLink(it, null, it.title, clusterDate));
+  box.append(meta, h);
+  if (it.summary) box.append(el("p", "snippet tmsummary", it.summary));
+  const rel = tmRelated(it, clusterDate);
+  if (rel) box.append(rel);
+  const disc = tmDiscussion(it);
+  if (disc) box.append(disc);
+  return box;
+}
+
+function tmCluster(c) {
+  const art = el("article", "story tmcluster");
+  const date = c.lead.date || "";
+  art.append(tmItem(c.lead, true, date));
+  for (const m of c.more) art.append(tmItem(m, false, m.date || date));
+  if (c.lead.id) {
+    const foot = el("div", "tmfoot");
+    foot.append(tmLink({ url: tmPermalink(c.lead.id) }, "tmpermalink", "Techmeme"));
+    art.append(foot);
+  }
+  return art;
+}
+
+function renderTechmeme() {
+  const box = $("#list");
+  const clusters = state.tm ? tmFilter(state.tm.clusters, state.q) : [];
+  const nodes = [];
+  let section = "";
+  for (const c of clusters) {
+    if (c.section !== section) { section = c.section; nodes.push(el("h2", "tmsection", section)); }
+    nodes.push(tmCluster(c));
+  }
+  box.replaceChildren(...nodes);
+  const empty = $("#empty");
+  empty.hidden = clusters.length > 0 || state.tmLoading;
+  empty.textContent = state.tmError && !state.tm ? "Couldn't load Techmeme (" + state.tmError + ")."
+    : (state.q || "").trim() ? "No matching Techmeme stories." : "No Techmeme stories right now.";
+  $("#count").textContent = clusters.length ? clusters.length + (clusters.length === 1 ? " story" : " stories") : "";
+  $("#older").hidden = true;
+  const s = $("#status");
+  if (state.tmLoading && !state.tm) s.textContent = "Loading Techmeme\u2026";
+  else if (state.tm) s.textContent = (state.tm.updated ? "Techmeme page: " + state.tm.updated : "Techmeme")
+    + (state.tm.stale ? " \u00b7 showing the last saved copy" : "") + (state.tmError ? " \u00b7 couldn't refresh: " + state.tmError : "");
+  else s.textContent = "";
+}
+
 function render() {
   for (const b of document.querySelectorAll("#papers button")) b.setAttribute("aria-pressed", String(b.dataset.paper === state.paper));
+  if (state.paper === "Techmeme") {
+    $("#sections").hidden = true;
+    $("#subs").hidden = true;
+    $("#q").placeholder = "Filter Techmeme stories";
+    renderTechmeme();
+    return;
+  }
+  $("#q").placeholder = "Search (press Search for full text)";
   renderSectionTabs();
   renderSubTabs();
   const now = Date.now();
@@ -227,6 +364,7 @@ async function load(fresh = false) {
 
 let searchAbort = null, searchGen = 0;
 function onQueryInput() {
+  if (state.paper === "Techmeme") { state.q = $("#q").value; render(); return; }
   state.q = $("#q").value;
   const q = state.q.trim();
   // Typing filters saved headlines only. Full-text results from an earlier query no longer apply.
@@ -240,6 +378,7 @@ function submitSearch(e) {
   if (e) e.preventDefault();
   const q = ($("#q").value || "").trim();
   state.q = $("#q").value;
+  if (state.paper === "Techmeme") { $("#q").blur(); render(); return; }
   if (q.length < 3) return;
   $("#q").blur();
   remoteSearch(q);
@@ -280,6 +419,7 @@ function init() {
   $("#papers").addEventListener("click", (e) => {
     const b = e.target.closest("button[data-paper]"); if (!b) return;
     const next = b.dataset.paper;
+    if (next === "Techmeme") loadTechmeme(false);
     state.section = resolveSection(state.section, state.paper, next);
     state.paper = next;
     state.sub = resolveSub(state.section, state.sub, state.paper);
@@ -293,19 +433,22 @@ function init() {
   });
   $("#q").addEventListener("input", onQueryInput);
   $("#q").addEventListener("keydown", (e) => { if (e.key === "Enter") submitSearch(e); });
-  $("#refresh").addEventListener("click", () => load(true));
+  $("#refresh").addEventListener("click", () => (state.paper === "Techmeme" ? loadTechmeme(true) : load(true)));
   $("#older").addEventListener("click", loadOlder);
   $("#subs").addEventListener("click", (e) => {
     const b = e.target.closest("button[data-sub]"); if (!b) return;
     state.sub = b.dataset.sub || "All";
     writeHash(); render(); scrollTo(0, 0);
   });
-  addEventListener("hashchange", () => { readHash(); render(); });
+  addEventListener("hashchange", () => { readHash(); if (state.paper === "Techmeme") loadTechmeme(false); render(); });
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible" && Date.now() - state.loadedAt > 5 * 60 * 1000) load(true);
+    if (document.visibilityState !== "visible") return;
+    if (state.paper === "Techmeme") { if (Date.now() - state.tmLoadedAt > 5 * 60 * 1000) loadTechmeme(true); }
+    else if (Date.now() - state.loadedAt > 5 * 60 * 1000) load(true);
   });
   render();
   load(false);
+  if (state.paper === "Techmeme") loadTechmeme(false);
 }
 
 init();
