@@ -161,6 +161,9 @@ export function parseTechmeme(html) {
     const [c, i] = m[1].split("i").map(Number);
     const day = /^(\d{2})(\d{2})(\d{2})p/.exec(item.id);
     if (day) item.date = "20" + day[1] + "-" + day[2] + "-" + day[3];
+    else if (byCluster.has(c) && byCluster.get(c).lead.date) item.date = byCluster.get(c).lead.date;
+    // Related links carry their cluster's date so /resolve can reject look-alike stories from other years.
+    if (item.date) for (const r of item.related || []) if (!r.date) r.date = item.date;
     if (i === 1 || !byCluster.has(c)) {
       const cl = { section, lead: item, more: [] };
       byCluster.set(c, cl);
@@ -275,7 +278,7 @@ export async function techmemeResponse(env, ctx, now = Date.now(), fetchImpl = f
 // DC's NewsBank) can be added by appending to PROVIDERS:
 //   { id, covers(outlet) -> bool, async find(env, { outlet, url, title, date, now }) -> { id, library } | null }
 
-export const RES_PREFIX = "res:";
+export const RES_PREFIX = "res2:"; // res: held a wrong match cached before dates were attached
 export const RES_HIT_TTL_S = 7 * 24 * 3600;
 export const RES_MISS_TTL_S = 3 * 3600;
 export const RES_MIN_SCORE = 0.4;
@@ -551,7 +554,8 @@ export async function resolveArticle(env, params, now = Date.now(), providers = 
   const chain = providersFor(outlet, providers);
   if (!chain.length) return { to: url, resolved: false, reason: "not covered" };
   const title = String(params.get("title") || "").slice(0, 400);
-  const date = /^\d{4}-\d{2}-\d{2}$/.test(params.get("date") || "") ? params.get("date") : "";
+  // Without a date, assume the story is current (Techmeme links to recent coverage), so old look-alike stories are penalized.
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(params.get("date") || "") ? params.get("date") : new Date(now).toISOString().slice(0, 10);
   if (!titleTokens(title).length) return { to: url, resolved: false, reason: "no title" };
   const kv = env && env.NEWS_HISTORY;
   const key = RES_PREFIX + hashText(url) + hashText(title);
