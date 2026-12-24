@@ -5,6 +5,8 @@ import { loadJar, saveJar, ezproxyLogin, takeQuota, looksLikeChallenge, looksLik
 import { PROQUEST_ACCOUNT } from "./feeds.js";
 import { pubKey } from "./ingest.js";
 import { monthOf, prevMonth } from "./history.js";
+import { normTitle, slugKey, quickSlug, fetchSitemapText, NEWS_SITEMAPS } from "./sections.js";
+import { rlookKey } from "./ingest.js";
 
 // Techmeme front page -> compact cluster JSON for the News page's Techmeme tab.
 // The front page (~420 KB) is fetched on demand by GET /techmeme when the stored snapshot is older than
@@ -278,7 +280,7 @@ export async function techmemeResponse(env, ctx, now = Date.now(), fetchImpl = f
 // DC's NewsBank) can be added by appending to PROVIDERS:
 //   { id, covers(outlet) -> bool, async find(env, { outlet, url, title, date, now }) -> { id, library } | null }
 
-export const RES_PREFIX = "res2:"; // res: held a wrong match cached before dates were attached
+export const RES_PREFIX = "res3:"; // res:/res2: held misses cached before exact-headline matching
 export const RES_HIT_TTL_S = 7 * 24 * 3600;
 export const RES_MISS_TTL_S = 3 * 3600;
 export const RES_MIN_SCORE = 0.4;
@@ -333,11 +335,22 @@ export function dateAdjust(want, cand) {
   return -0.35;
 }
 
+export const FUZZY_MAX_DAYS = 4;
+export const EXACT_MAX_DAYS = 3;
+// True when the candidate date is unknown or within maxDays of the wanted date.
+export function dateNear(want, cand, maxDays) {
+  const a = dayNum(want), b = dayNum(cand);
+  if (a == null || b == null) return true;
+  return Math.abs(a - b) <= maxDays;
+}
+
 export function bestMatch(want, date, candidates, outlet) {
   let best = null;
   for (const c of candidates || []) {
     if (!c || !c.id || !c.title) continue;
     if (outlet && c.pub && c.pub !== outlet.pub) continue;
+    // Fuzzy matches must be from about the same days: a look-alike headline from another week (or year) never passes.
+    if (!dateNear(date, c.date, FUZZY_MAX_DAYS)) continue;
     let score = titleScore(want, c.title);
     score += dateAdjust(date, c.date);
     if (!best || score > best.score) best = { ...c, score };
@@ -376,6 +389,165 @@ export function normalizeArticleUrl(url) {
     for (const k of [...u.searchParams.keys()]) if (/^(st|reflink|unlocked_article_code|mod|smid|smtyp)$/i.test(k) || /^utm_/i.test(k)) u.searchParams.delete(k);
     return u.href;
   } catch { return ""; }
+}
+
+
+// ---- real publisher headline ---------------------------------------------------
+const PUBLISHER_SUFFIX = /\s+(?:[-|\u2013\u2014])\s+(?:The New York Times|NYTimes\.com|WSJ|The Wall Street Journal|The Washington Post|Washington Post|Barron's|Barrons\.com|Business Insider|Insider|The Economist|Economist\.com)\s*$/i;
+
+export function stripPublisherSuffix(t) {
+  let s = String(t || "").replace(/\s+/g, " ").trim();
+  for (let i = 0; i < 2; i++) s = s.replace(PUBLISHER_SUFFIX, "").trim();
+  return s;
+}
+
+const attrOf = (tag, name) => {
+  const m = new RegExp("\\s" + name + "\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')", "i").exec(tag);
+  return m ? (m[1] !== undefined ? m[1] : m[2]) : "";
+};
+
+// og:title, else twitter:title, else <title>, from the article page's <head>. "" when nothing usable.
+export function headlineFromHtml(html) {
+  const s = String(html || "");
+  const end = s.search(/<\/head\s*>/i);
+  const head = end > 0 ? s.slice(0, end) : s.slice(0, 65536);
+  const metas = head.match(/<meta\b[^>]*>/gi) || [];
+  const pick = (key) => {
+    for (const tag of metas) {
+      const k = (attrOf(tag, "property") || attrOf(tag, "name")).toLowerCase();
+      if (k === key) { const v = decodeEntities(attrOf(tag, "content")).trim(); if (v) return v; }
+    }
+    return "";
+  };
+  let t = pick("og:title") || pick("twitter:title");
+  if (!t) { const m = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(head); t = m ? decodeEntities(m[1]).trim() : ""; }
+  t = stripPublisherSuffix(t);
+  if (!t || /^(just a moment|access denied|nytimes\.com|wsj\.com|barrons\.com|economist\.com|washingtonpost\.com|businessinsider\.com)\.{0,3}$/i.test(t)) return "";
+  return t.slice(0, 300);
+}
+
+export const HEAD_BYTES = 65536;
+export const HEAD_TIMEOUT_MS = 3500;
+const HEAD_FETCH_PUBS = new Set(["WAPO", "BI"]); // NYT, WSJ, Barron's and The Economist refuse non-browser clients (401/403).
+
+// Fetch the start of the article page and read its headline. Never throws; "" on any refusal or timeout.
+export async function fetchPublisherHeadline(url, fetchImpl = fetch) {
+  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), HEAD_TIMEOUT_MS) : null;
+  try {
+    const r = await fetchImpl(url, { headers: { "User-Agent": PQ_UA, "Accept": "text/html", "Accept-Encoding": "identity",
+      "Range": "bytes=0-" + (HEAD_BYTES - 1) }, redirect: "follow", ...(ctrl ? { signal: ctrl.signal } : {}) });
+    if (!r.ok && r.status !== 206) return "";
+    let text = "";
+    if (r.body && typeof r.body.getReader === "function") {
+      const reader = r.body.getReader();
+      const dec = new TextDecoder("utf-8");
+      let n = 0;
+      while (n < HEAD_BYTES) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        n += value.byteLength;
+        text += dec.decode(value, { stream: true });
+        if (/<\/head\s*>/i.test(text)) break;
+      }
+      text += dec.decode();
+      try { await reader.cancel(); } catch { /* ignore */ }
+    } else text = (await r.text()).slice(0, HEAD_BYTES);
+    return headlineFromHtml(text);
+  } catch { return ""; }
+  finally { if (timer) clearTimeout(timer); }
+}
+
+// NYT/WSJ: url slug -> normalized real headline, from the recent sitemap catalog the catalog crons keep (rlook:<paper>).
+export function catalogHeadline(rlookText, slug) {
+  const want = slugKey(slug);
+  if (!want || typeof rlookText !== "string") return null;
+  let start = rlookText.indexOf("\n") + 1;
+  while (start > 0 && start < rlookText.length) {
+    let end = rlookText.indexOf("\n", start);
+    if (end < 0) end = rlookText.length;
+    const line = rlookText.slice(start, end);
+    const t1 = line.indexOf("\t");
+    if (t1 > 0) {
+      const t2 = line.indexOf("\t", t1 + 1);
+      const sk = line.slice(t1 + 1, t2 < 0 ? line.length : t2);
+      if (sk === want) {
+        const t3 = t2 < 0 ? -1 : line.indexOf("\t", t2 + 1);
+        const t4 = t3 < 0 ? -1 : line.indexOf("\t", t3 + 1);
+        return { key: line.slice(0, t1), date: t4 >= 0 ? line.slice(t4 + 1).trim() : "" };
+      }
+    }
+    start = end + 1;
+  }
+  return null;
+}
+
+// Fallback when the catalog does not have the slug: scan the paper's public news sitemap for this URL.
+export function sitemapHeadline(xml, url, paper) {
+  const slug = quickSlug(url, paper);
+  if (!slug) return null;
+  const s = String(xml || "");
+  let at = s.indexOf(slug);
+  while (at >= 0) {
+    const bs = s.lastIndexOf("<url", at);
+    const end = s.indexOf("</url>", at);
+    const block = s.slice(bs < 0 ? at : bs, end < 0 ? undefined : end);
+    const loc = /<loc>([^<]*)<\/loc>/i.exec(block);
+    if (loc && quickSlug(decodeEntities(loc[1].trim()), paper) === slug) {
+      const t = /<news:title>([\s\S]*?)<\/news:title>/i.exec(block);
+      const d = /<news:publication_date>([^<]*)</i.exec(block);
+      if (t) return { title: decodeEntities(t[1].replace(/<!\[CDATA\[|\]\]>/g, "")).trim(), date: d ? d[1].slice(0, 10) : "" };
+    }
+    at = s.indexOf(slug, at + slug.length);
+  }
+  return null;
+}
+
+export async function realHeadline(env, outlet, url) {
+  const kv = env && env.NEWS_HISTORY;
+  if (outlet.pub === "NYT" || outlet.pub === "WSJ") {
+    const slug = quickSlug(url, outlet.pub);
+    if (kv) {
+      try {
+        const hit = catalogHeadline(await kv.get(rlookKey(outlet.pub), "text"), slug);
+        if (hit && hit.key) return { key: hit.key, title: hit.key, date: hit.date, src: "catalog" };
+      } catch { /* try the sitemap */ }
+    }
+    try {
+      const xml = await fetchSitemapText(NEWS_SITEMAPS[outlet.pub]);
+      const hit = sitemapHeadline(xml, url, outlet.pub);
+      if (hit && hit.title) return { key: normTitle(hit.title), title: hit.title, date: hit.date, src: "sitemap" };
+    } catch { /* no real headline */ }
+    return null;
+  }
+  if (HEAD_FETCH_PUBS.has(outlet.pub)) {
+    const t = await fetchPublisherHeadline(url);
+    if (t) return { key: normTitle(t), title: t, date: "", src: "head" };
+  }
+  return null;
+}
+
+// Exact normalized-title match (sections.js normTitle), same outlet, within EXACT_MAX_DAYS when both dates are known.
+export function exactMatch(key, date, candidates, outlet) {
+  if (!key) return null;
+  let best = null;
+  for (const c of candidates || []) {
+    if (!c || !c.id || !c.title) continue;
+    if (outlet && c.pub && c.pub !== outlet.pub) continue;
+    if (!dateNear(date, c.date, EXACT_MAX_DAYS)) continue;
+    const k = normTitle(c.title);
+    const bare = normTitle(String(c.title).replace(/^[^:]{2,40}:\s+/, ""));
+    if (k !== key && bare !== key) continue;
+    const a = dayNum(date), b = dayNum(c.date);
+    const dist = a != null && b != null ? Math.abs(a - b) : 9;
+    if (!best || dist < best.dist || (dist === best.dist && Number(c.id) > Number(best.id))) best = { ...c, dist };
+  }
+  return best;
+}
+
+// Words from the URL slug, added to the Techmeme text for fuzzy fallback scoring and search.
+export function slugText(url, pub) {
+  try { return slugKey(quickSlug(url, pub)); } catch { return ""; }
 }
 
 // Stored NYT/WSJ headlines (pub:<feed>:<month>, kept current by the feed crons). A match here costs no ProQuest search.
@@ -513,20 +685,41 @@ export async function proquestLibrarySearch(env, outlet, query, now = Date.now()
 export const arlingtonProquest = {
   id: "arlington-proquest",
   covers: (outlet) => !!outlet && LIBRARY_OUTLETS.some((o) => o.pub === outlet.pub),
-  async find(env, { outlet, title, date, now }) {
-    const stored = await storedPaperCandidates(env && env.NEWS_HISTORY, outlet);
-    const local = bestMatch(title, date, stored, outlet);
-    if (local) return { id: local.id, library: libraryLink(local.id), via: "stored" };
-    const terms = searchTerms(title, 3);
-    if (!terms.length) return null;
+  async find(env, { outlet, url, title, date, now }) {
+    const storedPaper = outlet.pub === "NYT" || outlet.pub === "WSJ";
+    const stored = storedPaper ? await storedPaperCandidates(env && env.NEWS_HISTORY, outlet) : [];
+    // 1. Real publisher headline -> exact normalized title match.
+    let real = null;
+    try { real = url ? await realHeadline(env, outlet, url) : null; } catch { real = null; }
     const prefix = "PUBID(" + outlet.pubids.join(" OR ") + ") AND ";
+    if (real && real.key) {
+      const local = exactMatch(real.key, date, stored, outlet);
+      if (local) return { id: local.id, library: libraryLink(local.id), via: "exact-stored" };
+      const words = real.key.split(" ").filter((w) => /^[a-z0-9]+$/.test(w)).slice(0, 12);
+      if (words.length) {
+        const r = await proquestLibrarySearch(env, outlet, prefix + words.join(" "), now);
+        if (!r.ok) return { error: r.error };
+        const hit = exactMatch(real.key, real.date || date, r.items, outlet);
+        if (hit) return { id: hit.id, library: libraryLink(hit.id), via: "exact-proquest" };
+        // Headline edited after ProQuest ingest: allow a close fuzzy match against the real headline.
+        const near = bestMatch(real.title, real.date || date, r.items, outlet);
+        if (near) return { id: near.id, library: libraryLink(near.id), via: "real-fuzzy" };
+      }
+    }
+    // 2. Fuzzy fallback on the Techmeme text plus the URL slug words.
+    const slug = url ? slugText(url, outlet.pub) : "";
+    const want = slug ? title + " " + slug : title;
+    const local = bestMatch(want, date, stored, outlet);
+    if (local) return { id: local.id, library: libraryLink(local.id), via: "stored" };
+    const terms = searchTerms(real && real.title ? real.title : want, 3);
+    if (!terms.length) return null;
     const r = await proquestLibrarySearch(env, outlet, prefix + terms.join(" "), now);
     if (!r.ok) return { error: r.error };
-    let best = bestMatch(title, date, r.items, outlet);
+    let best = bestMatch(want, date, r.items, outlet);
     // Nothing close enough: one broader retry with the two most distinctive words (still same outlet).
     if (!best && terms.length > 2) {
       const r2 = await proquestLibrarySearch(env, outlet, prefix + terms.slice(0, 2).join(" "), now);
-      if (r2.ok) best = bestMatch(title, date, r2.items, outlet);
+      if (r2.ok) best = bestMatch(want, date, r2.items, outlet);
     }
     return best ? { id: best.id, library: libraryLink(best.id), via: "proquest" } : null;
   },

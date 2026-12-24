@@ -256,7 +256,7 @@ const resolve = (params, env, opts) => worker.fetch(get("/resolve?" + new URLSea
   let r = await resolve({ url: "https://www.nytimes.com/2026/12/24/business/singapore-megaspeed-nvidia.html", title: "Singapore to Bring Criminal Charges Against Megaspeed", date: "2026-12-24" }, env, { origin: null });
   eq(r.status, 302);
   eq(r.headers.get("Location"), LIB(3435651022), "stored NYT headline resolves to the library copy");
-  eq(log.length, 0, "no live search needed");
+  ok(!log.some((l) => l.startsWith("POST")), "no live search needed (only the sitemap headline lookup)");
   eq(r.headers.get("Cache-Control"), "no-store, no-cache, must-revalidate");
 
   // WaPo via live ProQuest search.
@@ -337,4 +337,97 @@ const resolve = (params, env, opts) => worker.fetch(get("/resolve?" + new URLSea
 }
 
 globalThis.fetch = realFetch;
+
+// ---- exact-headline-first resolution ----
+{
+  eq(T.stripPublisherSuffix("Pentagon Seeks Bigger Role - The New York Times"), "Pentagon Seeks Bigger Role");
+  eq(T.stripPublisherSuffix("Chip Rally | Barron's"), "Chip Rally");
+  eq(T.stripPublisherSuffix("A Story - WSJ"), "A Story");
+  eq(T.headlineFromHtml('<html><head><meta property="og:title" content="SEC pressed Anthropic &amp; Trump"><title>Other - The Washington Post</title></head>'), "SEC pressed Anthropic & Trump", "og:title first");
+  eq(T.headlineFromHtml('<head><meta content="Tw Title" name="twitter:title"><title>Other</title></head>'), "Tw Title", "twitter:title before <title>");
+  eq(T.headlineFromHtml('<head><title>Watch Tesla&#39;s Cybercab - Business Insider</title></head>'), "Watch Tesla's Cybercab", "<title> with suffix stripped");
+  eq(T.headlineFromHtml('<head><meta property="og:title"\n content="Watch the Tesla Cybercab deliver itself" ></head>'), "Watch the Tesla Cybercab deliver itself");
+  eq(T.headlineFromHtml("<html><head><title>nytimes.com</title></head>"), "", "block page is not a headline");
+  eq(T.headlineFromHtml("<html><head><title>Just a moment...</title></head>"), "");
+  eq(T.headlineFromHtml(""), "");
+
+  eq(await T.fetchPublisherHeadline("https://www.barrons.com/x", async () => new Response("<title>barrons.com</title>", { status: 401 })), "");
+  eq(await T.fetchPublisherHeadline("https://www.businessinsider.com/x", async () => new Response('<head><meta property="og:title" content="Real BI Headline"></head><body>x</body>', { status: 206 })), "Real BI Headline");
+  eq(await T.fetchPublisherHeadline("https://www.washingtonpost.com/x", async () => { throw new Error("timeout"); }), "");
+
+  const rlook = "rlook1\npentagon seeks bigger role for industry in military cyber operations\tpentagon cyberattacks military war\tpolitics\t\t2026-12-24\n" +
+    "singapore to bring criminal charges against megaspeed\tsingapore megaspeed nvidia\tbusiness\t\t2026-12-24\n";
+  eq(T.catalogHeadline(rlook, "pentagon-cyberattacks-military-war"), { key: "pentagon seeks bigger role for industry in military cyber operations", date: "2026-12-24" });
+  eq(T.catalogHeadline(rlook, "not-there"), null);
+  const sm = '<urlset><url><loc>https://www.wsj.com/tech/ai/sk-hynix-to-begin-next-year-with-10-billion-ai-bet-41ec24cd</loc><news:news><news:publication_date>2026-12-24T01:26:00Z</news:publication_date><news:title>SK Hynix to Begin Next Year With $10 Billion AI Bet</news:title></news:news></url></urlset>';
+  eq(T.sitemapHeadline(sm, "https://www.wsj.com/tech/ai/sk-hynix-to-begin-next-year-with-10-billion-ai-bet-41ec24cd", "WSJ"), { title: "SK Hynix to Begin Next Year With $10 Billion AI Bet", date: "2026-12-24" });
+  eq(T.sitemapHeadline(sm, "https://www.wsj.com/other-story-12345678", "WSJ"), null);
+
+  const nyt = T.libraryOutletFor("https://www.nytimes.com/a");
+  const cands = [
+    { id: "3435704455", title: "Pentagon Seeks Bigger Role for Industry in Military Cyber Operations", date: "2026-12-24", pub: "NYT" },
+    { id: "3000000001", title: "Pentagon Seeks Bigger Role for Industry in Military Cyber Operations", date: "2024-12-24", pub: "NYT" },
+    { id: "3434891861", title: "Pentagon Ignores Own Rules to Approve a Musical Performance", date: "2026-12-22", pub: "NYT" },
+  ];
+  eq(T.exactMatch("pentagon seeks bigger role for industry in military cyber operations", "2026-12-24", cands, nyt).id, "3435704455", "Pentagon cyber article exact match, old-year duplicate rejected");
+  eq(T.exactMatch("pentagon seeks bigger role for industry in military cyber operations", "2026-12-24", [cands[1]], nyt), null);
+  eq(T.exactMatch("something else", "2026-12-24", cands, nyt), null);
+  eq(T.exactMatch("spacex acknowledges throttling ukraine drone forces", "2026-12-23",
+    [{ id: "5", title: "World News: SpaceX Acknowledges Throttling Ukraine Drone Forces", date: "2026-12-24", pub: "WSJ" }], T.libraryOutletFor("https://www.wsj.com/a")).id, "5", "section prefix ignored");
+
+  ok(!T.dateNear("2026-12-24", "2024-10-30", T.FUZZY_MAX_DAYS));
+  ok(T.dateNear("2026-12-24", "2026-12-22", T.FUZZY_MAX_DAYS));
+  ok(T.dateNear("2026-12-24", "", T.FUZZY_MAX_DAYS));
+  eq(T.bestMatch("Why Meta's Smart Glasses Sales Ban Is a Warning Shot for the Stock", "2026-12-24",
+    [{ id: "3122303527", title: "Why Meta's Smart Glasses Sales Ban Is a Warning Shot for the Stock", date: "2024-10-30", pub: "BARRONS" }], null), null,
+    "identical headline from 2024 never passes");
+  eq(T.slugText("https://www.nytimes.com/2026/12/24/us/politics/pentagon-cyberattacks-military-war.html", "NYT").trim(), "pentagon cyberattacks military war");
+  eq(T.slugText("https://www.wsj.com/tech/ai/sk-hynix-to-begin-next-year-with-10-billion-ai-bet-41ec24cd", "WSJ").trim(), "sk hynix to begin next year with 10 billion ai bet");
+
+  // End to end: Pentagon case, catalog headline -> stored exact match, no network.
+  T._resolve.resMemo.clear();
+  const kv = makeKV({
+    "rlook:NYT": rlook,
+    "pub:nyt-proquest:2026-12": JSON.stringify([
+      { paper: "NYT", title: "Pentagon Seeks Bigger Role for Industry in Military Cyber Operations", date: "2026-12-24",
+        link: "https://library.access.arlingtonva.us/login?url=https://www.proquest.com/docview/3435704455?accountid=57895" }]),
+  });
+  const log = [];
+  globalThis.fetch = async (u) => { log.push(String(u)); return new Response("", { status: 404 }); };
+  const env = { ALLOWED_ORIGIN: ORIGIN, NEWS_HISTORY: kv, LIB_USER: "u", LIB_PIN: "p" };
+  let r = await resolve({ url: "https://www.nytimes.com/2026/12/24/us/politics/pentagon-cyberattacks-military-war.html",
+    title: "The Pentagon releases a cyber strategy that aims to embed private contractors more deeply into its cyberattack operations via \u201cCyber Effects as a Service\u201d",
+    date: "2026-12-24", format: "json" }, env, { origin: null });
+  let j = await r.json();
+  eq([j.resolved, j.id, j.to], [true, "3435704455", "/go?id=3435704455"], "Pentagon rewritten summary resolves to the ProQuest article");
+  eq(log.length, 0, "catalog + stored headlines: no network");
+  ok([...kv.store.keys()].some((k) => k.startsWith("res3:")), "new cache prefix res3");
+  eq(T.RES_PREFIX, "res3:");
+
+  // WaPo: og:title from the article head -> exact match in ProQuest results.
+  T._resolve.resMemo.clear();
+  const log2 = [];
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    log2.push((init.method || "GET") + " " + u.slice(0, 80));
+    if (u.startsWith("https://www.washingtonpost.com/")) return new Response('<head><meta property="og:title" content="SEC pressed Anthropic to comply with Trump\u2019s order renaming AI to super intelligence - The Washington Post"></head>', { status: 200 });
+    if (u.includes("/login")) return new Response("", { status: 302, headers: { Location: "https://www-proquest-com.library.access.arlingtonva.us/globalnews/", "Set-Cookie": "ezproxy=abc; Path=/" } });
+    if ((init.method || "GET") === "POST") return new Response(RESULTS([["3435586798", "SEC pressed Anthropic to comply with Trump\u2019s order renaming AI to super intelligence", "The Washington Post (Online) Dec 23, 2026."]]), { status: 200 });
+    if (u.includes("/globalnews/")) return new Response(FORM, { status: 200 });
+    return new Response("", { status: 404 });
+  };
+  r = await resolve({ url: "https://www.washingtonpost.com/technology/2026/12/23/sec-pressed-anthropic/", title: "A letter shows the SEC pressed Anthropic to use super intelligence", date: "2026-12-23" },
+    { ALLOWED_ORIGIN: ORIGIN, NEWS_HISTORY: makeKV(), LIB_USER: "u", LIB_PIN: "p" }, { origin: null });
+  eq(r.headers.get("Location"), "/go?id=3435586798", "WaPo resolved by its og:title");
+  ok(log2.some((l) => l.startsWith("GET https://www.washingtonpost.com/")), "article head fetched");
+
+  // Barron's refuses head fetches: slug words join the fuzzy fallback; old look-alike rejected by date.
+  T._resolve.resMemo.clear();
+  pqMock(RESULTS([["3122303527", "Meta Earnings Sparkled. But There's a Warning for the Stock.", "Barron's (Online) ; New York . 30 Oct 2024."]]), log);
+  r = await resolve({ url: "https://www.barrons.com/articles/meta-stock-smart-glasses-ban-3c58d326", title: "Why Meta's Smart Glasses Sales Ban Is a Warning Shot for the Stock", date: "2026-12-24", format: "json" },
+    { ALLOWED_ORIGIN: ORIGIN, NEWS_HISTORY: makeKV(), LIB_USER: "u", LIB_PIN: "p" }, { origin: null });
+  j = await r.json();
+  eq([j.resolved, j.to], [false, "https://www.barrons.com/articles/meta-stock-smart-glasses-ban-3c58d326"], "2024 Barron's look-alike is not used");
+}
+
 console.log("techmeme tests: " + n + " passed");
