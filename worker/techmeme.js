@@ -280,10 +280,12 @@ export async function techmemeResponse(env, ctx, now = Date.now(), fetchImpl = f
 // DC's NewsBank) can be added by appending to PROVIDERS:
 //   { id, covers(outlet) -> bool, async find(env, { outlet, url, title, date, now }) -> { id, library } | null }
 
-export const RES_PREFIX = "res3:"; // res:/res2: held misses cached before exact-headline matching
+export const RES_PREFIX = "res4:"; // res:/res2: held misses cached before exact-headline matching
 export const RES_HIT_TTL_S = 7 * 24 * 3600;
 export const RES_MISS_TTL_S = 3 * 3600;
 export const RES_MIN_SCORE = 0.4;
+// When the real publisher headline is known, a non-exact match must be very close (headline edited after ingest).
+export const REAL_FUZZY_MIN = 0.75;
 
 const STOP = new Set(("a an the and or but of to in on for with at by from as is are was were be been it its this that these those " +
   "says said say will would could should can may might has have had do does did not no new after before over into about than then " +
@@ -344,7 +346,7 @@ export function dateNear(want, cand, maxDays) {
   return Math.abs(a - b) <= maxDays;
 }
 
-export function bestMatch(want, date, candidates, outlet) {
+export function bestMatch(want, date, candidates, outlet, minScore = RES_MIN_SCORE) {
   let best = null;
   for (const c of candidates || []) {
     if (!c || !c.id || !c.title) continue;
@@ -355,7 +357,7 @@ export function bestMatch(want, date, candidates, outlet) {
     score += dateAdjust(date, c.date);
     if (!best || score > best.score) best = { ...c, score };
   }
-  return best && best.score >= RES_MIN_SCORE ? best : null;
+  return best && best.score >= minScore ? best : null;
 }
 
 const CALENDAR = new Set(("january february march april june july august september october november december jan feb mar apr jun jul " +
@@ -537,7 +539,9 @@ export function exactMatch(key, date, candidates, outlet) {
     if (!dateNear(date, c.date, EXACT_MAX_DAYS)) continue;
     const k = normTitle(c.title);
     const bare = normTitle(String(c.title).replace(/^[^:]{2,40}:\s+/, ""));
-    if (k !== key && bare !== key) continue;
+    // ProQuest often appends a subhead or deck ("Headline; Plus, ...", "Headline. Deck sentence...").
+    const pfx = key.split(" ").length >= 4 && (k.startsWith(key + " ") || bare.startsWith(key + " "));
+    if (k !== key && bare !== key && !pfx) continue;
     const a = dayNum(date), b = dayNum(c.date);
     const dist = a != null && b != null ? Math.abs(a - b) : 9;
     if (!best || dist < best.dist || (dist === best.dist && Number(c.id) > Number(best.id))) best = { ...c, dist };
@@ -702,11 +706,25 @@ export const arlingtonProquest = {
         const hit = exactMatch(real.key, real.date || date, r.items, outlet);
         if (hit) return { id: hit.id, library: libraryLink(hit.id), via: "exact-proquest" };
         // Headline edited after ProQuest ingest: allow a close fuzzy match against the real headline.
-        const near = bestMatch(real.title, real.date || date, r.items, outlet);
+        const near = bestMatch(real.title, real.date || date, r.items, outlet, REAL_FUZZY_MIN);
         if (near) return { id: near.id, library: libraryLink(near.id), via: "real-fuzzy" };
       }
     }
-    // 2. Fuzzy fallback on the Techmeme text plus the URL slug words.
+    // The publisher headline is known but no library record carries it: the article is not indexed (or is filed
+    // under a different headline). Fuzzy matching on Techmeme's summary could pick an earlier, related story, so
+    // only a close fuzzy match on the real headline is allowed.
+    if (real && real.key) {
+      const rd = real.date || date;
+      const near = bestMatch(real.title, rd, stored, outlet, REAL_FUZZY_MIN);
+      if (near) return { id: near.id, library: libraryLink(near.id), via: "real-fuzzy-stored" };
+      const words = searchTerms(real.title, 3);
+      if (!words.length) return null;
+      const rr = await proquestLibrarySearch(env, outlet, prefix + words.join(" "), now);
+      if (!rr.ok) return { error: rr.error };
+      const nb = bestMatch(real.title, rd, rr.items, outlet, REAL_FUZZY_MIN);
+      return nb ? { id: nb.id, library: libraryLink(nb.id), via: "real-fuzzy" } : null;
+    }
+    // 2. Fuzzy fallback on the Techmeme text plus the URL slug words (no publisher headline available).
     const slug = url ? slugText(url, outlet.pub) : "";
     const want = slug ? title + " " + slug : title;
     const local = bestMatch(want, date, stored, outlet);

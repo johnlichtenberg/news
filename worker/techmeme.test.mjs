@@ -401,8 +401,8 @@ globalThis.fetch = realFetch;
   let j = await r.json();
   eq([j.resolved, j.id, j.to], [true, "3435704455", "/go?id=3435704455"], "Pentagon rewritten summary resolves to the ProQuest article");
   eq(log.length, 0, "catalog + stored headlines: no network");
-  ok([...kv.store.keys()].some((k) => k.startsWith("res3:")), "new cache prefix res3");
-  eq(T.RES_PREFIX, "res3:");
+  ok([...kv.store.keys()].some((k) => k.startsWith("res4:")), "new cache prefix res4");
+  eq(T.RES_PREFIX, "res4:");
 
   // WaPo: og:title from the article head -> exact match in ProQuest results.
   T._resolve.resMemo.clear();
@@ -428,6 +428,36 @@ globalThis.fetch = realFetch;
     { ALLOWED_ORIGIN: ORIGIN, NEWS_HISTORY: makeKV(), LIB_USER: "u", LIB_PIN: "p" }, { origin: null });
   j = await r.json();
   eq([j.resolved, j.to], [false, "https://www.barrons.com/articles/meta-stock-smart-glasses-ban-3c58d326"], "2024 Barron's look-alike is not used");
+}
+
+
+// ---- real headline known: related earlier stories are not accepted ----
+{
+  const wsj = T.libraryOutletFor("https://www.wsj.com/a");
+  eq(T.exactMatch("dust off your printer the hard copy is making a comeback", "2026-12-24",
+    [{ id: "3435550069", title: "Dust Off Your Printer. The Hard Copy Is Making a Comeback. Tech outages have driven office workers to print.", date: "2026-12-24", pub: "WSJ" }], wsj).id, "3435550069",
+    "ProQuest deck after the headline still counts as exact");
+  eq(T.exactMatch("inside the burgeoning business of marketing hope to estranged parents", "2026-12-23",
+    [{ id: "3435712470", title: "Inside the Burgeoning Business of Marketing Hope to Estranged Parents ; Plus, online retailers struggle", date: "2026-12-24", pub: "WSJ" }], wsj).id, "3435712470");
+  eq(T.exactMatch("openai agents", "2026-12-24", [{ id: "7", title: "OpenAI Agents Wrote Poetry", date: "2026-12-24", pub: "NYT" }], null), null, "short keys need a full match");
+  ok(T.titleScore("openai reveals what caused its ai agents to hold a virtual wedding", "OpenAI Agents Wrote Poetry and Held Virtual Wedding in Experiment Gone Awry") < T.REAL_FUZZY_MIN,
+    "earlier related story is below the real-headline fuzzy threshold");
+
+  T._resolve.resMemo.clear();
+  const kv = makeKV({
+    "rlook:NYT": "rlook1\nopenai reveals what caused its ai agents to hold a virtual wedding\topenai agents wedding cause\tbusiness\t\t2026-12-24\n",
+    "pub:nyt-proquest:2026-12": JSON.stringify([
+      { paper: "NYT", title: "OpenAI Agents Wrote Poetry and Held Virtual Wedding in Experiment Gone Awry", date: "2026-12-22",
+        link: "https://library.access.arlingtonva.us/login?url=https://www.proquest.com/docview/3434219572?accountid=57895" }]),
+  });
+  const log = [];
+  pqMock(RESULTS([["3434219572", "OpenAI Agents Wrote Poetry and Held Virtual Wedding in Experiment Gone Awry", "New York Times (Online) Dec 22, 2026."]]), log);
+  let r = await resolve({ url: "https://www.nytimes.com/2026/12/24/business/openai-agents-wedding-cause.html",
+    title: "OpenAI Reveals What Caused Its A.I. Agents to Hold a Virtual Wedding", date: "2026-12-24", format: "json" },
+    { ALLOWED_ORIGIN: ORIGIN, NEWS_HISTORY: kv, LIB_USER: "u", LIB_PIN: "p" }, { origin: null });
+  let j = await r.json();
+  eq([j.resolved, j.to], [false, "https://www.nytimes.com/2026/12/24/business/openai-agents-wedding-cause.html"],
+    "known publisher headline with no matching record falls back instead of an earlier related story");
 }
 
 console.log("techmeme tests: " + n + " passed");
