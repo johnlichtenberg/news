@@ -8,7 +8,7 @@
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#111214" media="(prefers-color-scheme: dark)">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src https://news-feeds-relay.johnlichtenberg.workers.dev; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src https://news-feeds-relay.johnlichtenberg.workers.dev; frame-src 'self'; base-uri 'none'; form-action 'none'">
 <title>News · NYT &amp; WSJ via ProQuest</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="style.css">
@@ -31,6 +31,7 @@
     <button type="button" data-paper="NYT" aria-pressed="false">NYT</button>
     <button type="button" data-paper="WSJ" aria-pressed="false">WSJ</button>
     <button type="button" data-paper="Techmeme" aria-pressed="false">Techmeme</button>
+    <button type="button" data-paper="x-text" aria-pressed="false">x-text</button>
   </div>
   <div id="sections" class="tabs sections" role="toolbar" aria-label="Section" hidden></div>
   <div id="subs" class="tabs sections subs" role="toolbar" aria-label="Subsection" hidden></div>
@@ -44,6 +45,7 @@
   <div id="list" class="list"></div>
   <p id="empty" class="empty" hidden>No articles right now.</p>
   <button id="older" type="button" class="older" hidden></button>
+  <iframe id="xtext" class="xtext" title="x-text" hidden></iframe>
   <noscript><p class="empty">This page needs JavaScript to load the headlines.</p></noscript>
 </main>
 <footer class="foot">

@@ -107,3 +107,18 @@ main, .foot { max-width: var(--maxw); margin: 0 auto; padding: 0 max(12px, env(s
 @media (min-width: 1100px) {
   .tmheadline { font-size: 21px; }
 }
+
+/* x-text tab: same-origin /x-text/ fills the viewport below the slim header/tab bar. */
+.xtext { display: block; width: 100%; height: 100%; border: 0; background: var(--bg); }
+.xtext[hidden] { display: none; }
+body.xtext-on { height: 100vh; height: 100dvh; overflow: hidden; display: flex; flex-direction: column; }
+body.xtext-on .library, body.xtext-on .count, body.xtext-on .refresh,
+body.xtext-on .search, body.xtext-on #sections, body.xtext-on #subs,
+body.xtext-on #status, body.xtext-on #list, body.xtext-on #empty, body.xtext-on #older,
+body.xtext-on .foot { display: none; }
+body.xtext-on .top { position: static; flex: 0 0 auto; }
+body.xtext-on main { flex: 1 1 auto; min-height: 0; max-width: none; width: 100%; padding: 0; display: flex; }
+body.xtext-on .xtext { flex: 1 1 auto; }
+#papers { overflow-x: auto; overflow-y: hidden; flex-wrap: nowrap; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
+#papers::-webkit-scrollbar { display: none; }
+#papers button { flex: 0 0 auto; }

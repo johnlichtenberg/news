@@ -50,7 +50,8 @@ ok(html.includes('data-paper="Techmeme"'), "Techmeme tab beside the paper tabs")
 ok(html.indexOf('data-paper="WSJ"') < html.indexOf('data-paper="Techmeme"'), "Techmeme follows WSJ");
 ok(/from "\.\/techmeme\.js"/.test(app), "app loads the Techmeme helpers");
 ok(/getJSON\("\/techmeme"/.test(app), "tab loads GET /techmeme");
-ok(/state\.paper = p === "NYT" \|\| p === "WSJ" \|\| p === "Techmeme"/.test(app), "#paper=Techmeme is remembered in the hash");
+const lib = readFileSync(new URL("../docs/lib.js", import.meta.url), "utf8");
+ok(/p === "NYT" \|\| p === "WSJ" \|\| p === "Techmeme"/.test(lib) && /paperFromHash\(location\.hash\)/.test(app), "#paper=Techmeme is remembered in the hash");
 ok(/Library/.test(app) && /libbadge/.test(app) && /\.libbadge/.test(css), "library indicator rendered and styled");
 ok(/tmLink\(/.test(app) && /noopener noreferrer/.test(app), "links open safely");
 ok(!/innerHTML|insertAdjacentHTML|document\.write/.test(app + helpers), "Techmeme DOM built with textContent only");

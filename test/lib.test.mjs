@@ -1,7 +1,7 @@
 // node test/lib.test.mjs
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { combineFeeds, filterItems, sectionsFor, subsectionsFor, SECTION_ORDER, NYT_SECTIONS, WSJ_SECTIONS, MERGED_SECTIONS, NYT_SUBSECTIONS, resolveSection, resolveSub, canonicalSection, sectionMatches, itemMatches, dayLabel, etToday, clockET, feedLists, nextOlderMonth, monthLabel, parseQuery, queryMatches, filterByQuery, snippetAround, mergeSearchHits } from "../docs/lib.js";
+import { combineFeeds, filterItems, sectionsFor, subsectionsFor, SECTION_ORDER, NYT_SECTIONS, WSJ_SECTIONS, MERGED_SECTIONS, NYT_SUBSECTIONS, resolveSection, resolveSub, canonicalSection, sectionMatches, itemMatches, dayLabel, etToday, clockET, feedLists, nextOlderMonth, monthLabel, parseQuery, queryMatches, filterByQuery, snippetAround, mergeSearchHits, paperFromHash, xtextSrc, XTEXT_SRC, TAB_PAPERS } from "../docs/lib.js";
 import { parseProquest } from "../worker/parse.js";
 import { FEEDS } from "../worker/feeds.js";
 
@@ -254,5 +254,40 @@ ok(!/localStorage|sessionStorage/.test(readFileSync(new URL("../docs/lib.js", im
   ok(merged.find((i) => i.doc === "20").snippet.includes("in the body"));
 }
 
+
+
+// --- x-text tab ---
+{
+  const appSrc = readFileSync(new URL("../docs/app.js", import.meta.url), "utf8");
+  const htmlSrc = readFileSync(new URL("../docs/index.html", import.meta.url), "utf8");
+  const cssSrc = readFileSync(new URL("../docs/style.css", import.meta.url), "utf8");
+  eq(TAB_PAPERS, ["All", "NYT", "WSJ", "Techmeme", "x-text"], "x-text is the tab after Techmeme");
+  eq(paperFromHash("#paper=x-text"), "x-text");
+  eq(paperFromHash("paper=x-text&section=Business"), "x-text");
+  eq(paperFromHash("#paper=Techmeme"), "Techmeme");
+  eq(paperFromHash("#paper=NYT"), "NYT");
+  eq(paperFromHash("#paper=WSJ"), "WSJ");
+  eq(paperFromHash(""), "All");
+  eq(paperFromHash("#paper=X-Text"), "All", "tab names are exact");
+  eq(paperFromHash("#paper=other"), "All");
+  eq(XTEXT_SRC, "/x-text/", "embed is the same-origin relative path");
+  eq(xtextSrc("", "All"), "", "loading All does not set the iframe src");
+  eq(xtextSrc("", "NYT"), "");
+  eq(xtextSrc("", "WSJ"), "");
+  eq(xtextSrc("", "Techmeme"), "");
+  eq(xtextSrc(null, "x-text"), "/x-text/", "first visit to x-text loads /x-text/");
+  eq(xtextSrc("/x-text/", "All"), "/x-text/", "leaving the tab keeps the iframe src");
+  eq(xtextSrc("/x-text/", "x-text"), "/x-text/", "returning does not reload the iframe");
+  const papers = [...htmlSrc.matchAll(/data-paper="([^"]+)"/g)].map((m) => m[1]);
+  eq(papers, ["All", "NYT", "WSJ", "Techmeme", "x-text"], "tab bar order");
+  ok(/<iframe id="xtext"[^>]*hidden><\/iframe>/.test(htmlSrc) && !/<iframe[^>]*\ssrc=/.test(htmlSrc), "iframe starts hidden with no src");
+  ok(/frame-src 'self'/.test(htmlSrc), "CSP allows the same-origin embed");
+  ok(/paperFromHash\(location\.hash\)/.test(appSrc), "hash routing uses paperFromHash");
+  ok(/xtextSrc\(frame\.getAttribute\("src"\), state\.paper\)/.test(appSrc), "iframe src is set lazily");
+  ok(/frame\.hidden = !on/.test(appSrc), "switching away hides the iframe instead of removing it");
+  ok(/body\.xtext-on/.test(cssSrc) && /100dvh/.test(cssSrc), "x-text tab fills the remaining viewport");
+  ok(/body\.xtext-on \.search/.test(cssSrc) && /body\.xtext-on \.foot/.test(cssSrc), "news search and footer hide on the x-text tab");
+  ok(!/(^|[\/"'])(www\.)?(x|twitter)\.com|\/\/t\.co/.test(htmlSrc + appSrc), "no x.com or t.co links in the news page");
+}
 
 console.log(`page tests: ${n} passed`);

@@ -369,3 +369,21 @@ export function mergeSearchHits(headlineItems, hits, paper = "All", libraryLink,
   if (section !== "All") items = items.filter((it) => itemMatches(it, section, paper, sub));
   return sortStories(items);
 }
+
+// Paper tabs, in tab-bar order. "x-text" embeds the same-origin /x-text/ reader.
+export const TAB_PAPERS = ["All", "NYT", "WSJ", "Techmeme", "x-text"];
+export const XTEXT_SRC = "/x-text/";
+
+// Read the selected tab from a location hash ("#paper=x-text&..."). Unknown values fall back to All.
+export function paperFromHash(hash) {
+  const p = new URLSearchParams(String(hash || "").replace(/^#/, "")).get("paper");
+  return p === "NYT" || p === "WSJ" || p === "Techmeme" || p === "x-text" ? p : "All";
+}
+
+// Lazy embed: the iframe gets /x-text/ only the first time the x-text tab is selected,
+// and keeps that src afterwards so hiding the tab preserves its scroll position and state.
+export function xtextSrc(currentSrc, paper) {
+  const cur = currentSrc || "";
+  if (cur) return cur;
+  return paper === "x-text" ? XTEXT_SRC : "";
+}

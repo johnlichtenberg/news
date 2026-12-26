@@ -1,4 +1,4 @@
-import { combineFeeds, filterItems, filterByQuery, mergeSearchHits, dayLabel, clockET, feedLists, nextOlderMonth, monthLabel, sectionsFor, subsectionsFor, isKnownSection, resolveSection, canonicalSection, resolveSub } from "./lib.js";
+import { combineFeeds, filterItems, filterByQuery, mergeSearchHits, dayLabel, clockET, feedLists, nextOlderMonth, monthLabel, sectionsFor, subsectionsFor, isKnownSection, resolveSection, canonicalSection, resolveSub, paperFromHash, xtextSrc } from "./lib.js";
 import { tmHref, tmPermalink, tmClusters, tmFilter, tmDiscussionSummary } from "./techmeme.js";
 
 const RELAY = "https://news-feeds-relay.johnlichtenberg.workers.dev";
@@ -62,8 +62,8 @@ async function loadAllOlder() {
 
 function readHash() {
   const h = new URLSearchParams(location.hash.slice(1));
-  const p = h.get("paper"), s = h.get("section"), sub = h.get("sub");
-  state.paper = p === "NYT" || p === "WSJ" || p === "Techmeme" ? p : "All";
+  const s = h.get("section"), sub = h.get("sub");
+  state.paper = paperFromHash(location.hash);
   state.section = s && isKnownSection(s) ? (canonicalSection(s, state.paper) || "All") : "All";
   state.sub = resolveSub(state.section, sub, state.paper);
 }
@@ -294,8 +294,32 @@ function renderTechmeme() {
   else s.textContent = "";
 }
 
+// x-text tab: lazily embed same-origin /x-text/ and keep the iframe mounted when hidden.
+let newsScroll = 0;
+function syncXtext() {
+  const on = state.paper === "x-text";
+  const was = document.body.classList.contains("xtext-on");
+  if (on && !was) newsScroll = scrollY;
+  const frame = $("#xtext");
+  if (frame) {
+    const next = xtextSrc(frame.getAttribute("src"), state.paper);
+    if (next && frame.getAttribute("src") !== next) frame.setAttribute("src", next);
+    frame.hidden = !on;
+  }
+  document.body.classList.toggle("xtext-on", on);
+  if (!on && was) scrollTo(0, newsScroll);
+}
+
 function render() {
   for (const b of document.querySelectorAll("#papers button")) b.setAttribute("aria-pressed", String(b.dataset.paper === state.paper));
+  if (state.paper === "x-text") {
+    $("#sections").hidden = true;
+    $("#subs").hidden = true;
+    $("#older").hidden = true;
+    syncXtext();
+    return;
+  }
+  syncXtext();
   if (state.paper === "Techmeme") {
     $("#sections").hidden = true;
     $("#subs").hidden = true;
@@ -419,11 +443,14 @@ function init() {
   $("#papers").addEventListener("click", (e) => {
     const b = e.target.closest("button[data-paper]"); if (!b) return;
     const next = b.dataset.paper;
+    const prev = state.paper;
     if (next === "Techmeme") loadTechmeme(false);
     state.section = resolveSection(state.section, state.paper, next);
     state.paper = next;
     state.sub = resolveSub(state.section, state.sub, state.paper);
-    writeHash(); render(); scrollTo(0, 0);
+    writeHash(); render();
+    if (next === "x-text") scrollTo(0, 0);
+    else if (prev !== "x-text") scrollTo(0, 0);
   });
   $("#sections").addEventListener("click", (e) => {
     const b = e.target.closest("button[data-section]"); if (!b) return;
@@ -444,7 +471,7 @@ function init() {
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState !== "visible") return;
     if (state.paper === "Techmeme") { if (Date.now() - state.tmLoadedAt > 5 * 60 * 1000) loadTechmeme(true); }
-    else if (Date.now() - state.loadedAt > 5 * 60 * 1000) load(true);
+    else if (state.paper !== "x-text" && Date.now() - state.loadedAt > 5 * 60 * 1000) load(true);
   });
   render();
   load(false);
